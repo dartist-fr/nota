@@ -62,11 +62,22 @@ public final class UpdateLogic {
      */
     public static Info parse(String json) {
         if (json == null) throw new IllegalArgumentException("update.json vide");
-        String version = stringField(json, "version");
-        String apkUrl = stringField(json, "apkUrl");
-        String sha256 = stringField(json, "sha256");
-        String notes = stringField(json, "notes");
-        int versionCode = intField(json, "versionCode");
+        // Vrai parseur JSON (celui de Core) : un champ cité dans les notes
+        // ne peut pas être confondu avec le vrai champ.
+        java.util.Map<String, Object> m;
+        try {
+            Object root = Core.Json.parse(json);
+            if (!(root instanceof java.util.Map)) throw new IllegalArgumentException("racine invalide");
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> map = (java.util.Map<String, Object>) root;
+            m = map;
+        } catch (IllegalArgumentException e) { throw e; }
+        String version = m.get("version") instanceof String ? (String) m.get("version") : null;
+        String apkUrl = m.get("apkUrl") instanceof String ? (String) m.get("apkUrl") : null;
+        String sha256 = m.get("sha256") instanceof String ? (String) m.get("sha256") : null;
+        String notes = m.get("notes") instanceof String ? (String) m.get("notes") : null;
+        int versionCode = m.get("versionCode") instanceof Number
+                ? ((Number) m.get("versionCode")).intValue() : -1;
 
         if (version == null || version.trim().isEmpty()) {
             throw new IllegalArgumentException("version manquante");
@@ -150,66 +161,4 @@ public final class UpdateLogic {
         return hex.toString();
     }
 
-    // ---- Analyse JSON minimale (chaînes et entier, échappements usuels) ----
-
-    private static int fieldValueStart(String json, String field) {
-        String key = "\"" + field + "\"";
-        int keyAt = json.indexOf(key);
-        if (keyAt < 0) return -1;
-        int colon = json.indexOf(':', keyAt + key.length());
-        if (colon < 0) return -1;
-        int i = colon + 1;
-        while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
-        return i;
-    }
-
-    private static String stringField(String json, String field) {
-        int i = fieldValueStart(json, field);
-        if (i < 0 || i >= json.length() || json.charAt(i) != '"') return null;
-        StringBuilder out = new StringBuilder();
-        i++;
-        while (i < json.length()) {
-            char c = json.charAt(i++);
-            if (c == '"') return out.toString();
-            if (c == '\\' && i < json.length()) {
-                char esc = json.charAt(i++);
-                switch (esc) {
-                    case 'n': out.append('\n'); break;
-                    case 't': out.append('\t'); break;
-                    case 'r': out.append('\r'); break;
-                    case 'b': out.append('\b'); break;
-                    case 'f': out.append('\f'); break;
-                    case 'u':
-                        if (i + 4 <= json.length()) {
-                            try {
-                                out.append((char) Integer.parseInt(
-                                        json.substring(i, i + 4), 16));
-                            } catch (NumberFormatException ignored) {
-                                // Échappement invalide : caractère ignoré.
-                            }
-                            i += 4;
-                        }
-                        break;
-                    default: out.append(esc); break;
-                }
-            } else {
-                out.append(c);
-            }
-        }
-        return null; // Chaîne non terminée.
-    }
-
-    private static int intField(String json, String field) {
-        int i = fieldValueStart(json, field);
-        if (i < 0) return -1;
-        int start = i;
-        if (i < json.length() && json.charAt(i) == '-') i++;
-        while (i < json.length() && Character.isDigit(json.charAt(i))) i++;
-        if (i == start) return -1;
-        try {
-            return Integer.parseInt(json.substring(start, i));
-        } catch (NumberFormatException e) {
-            return -1;
-        }
-    }
 }

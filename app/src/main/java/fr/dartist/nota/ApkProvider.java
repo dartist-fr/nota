@@ -40,6 +40,14 @@ public class ApkProvider extends ContentProvider {
         }
         File dir = new File(getContext().getCacheDir(), "updates");
         File file = new File(dir, name);
+        try {
+            // Défense en profondeur : le chemin réel doit rester dans cache/updates
+            // (symlink ou nom piégé refusés), pas seulement le nom affiché.
+            if (!file.getCanonicalPath().startsWith(dir.getCanonicalPath() + File.separator))
+                throw new FileNotFoundException("Fichier non autorisé : " + uri);
+        } catch (java.io.IOException e) {
+            throw new FileNotFoundException("Fichier non autorisé : " + uri);
+        }
         if (!file.isFile()) {
             throw new FileNotFoundException("APK introuvable : " + name);
         }

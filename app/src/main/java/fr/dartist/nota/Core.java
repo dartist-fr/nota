@@ -12,6 +12,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Cœur logique de Nota, sans dépendance Android (testable en JVM). */
 public final class Core {
@@ -42,6 +44,8 @@ public final class Core {
         public long createdAt, modifiedAt, trashedAt; // trashedAt=0 : pas en corbeille
         public int color; // 0 = aucune
         public List<String> labelIds = new ArrayList<>();
+        public String dailyDate = ""; // yyyy-MM-dd si note du jour, sinon vide
+        transient String searchCache; transient int searchCacheKey;
 
         public Note copy() {
             Note n = new Note();
@@ -49,7 +53,7 @@ public final class Core {
             for (Span s : spans) n.spans.add(s.copy());
             n.pinned = pinned; n.archived = archived;
             n.createdAt = createdAt; n.modifiedAt = modifiedAt; n.trashedAt = trashedAt;
-            n.color = color; n.labelIds = new ArrayList<>(labelIds);
+            n.color = color; n.labelIds = new ArrayList<>(labelIds); n.dailyDate = dailyDate;
             return n;
         }
         public boolean isEmpty() { return title.trim().isEmpty() && body.trim().isEmpty(); }
@@ -111,12 +115,88 @@ public final class Core {
         return n;
     }
 
+    static String haystack(Note n) {
+        int key = (n.title + "\n" + n.body).hashCode();
+        if (n.searchCache == null || n.searchCacheKey != key) {
+            n.searchCache = normalize(n.title + "\n" + n.body);
+            n.searchCacheKey = key;
+        }
+        return n.searchCache;
+    }
+
     public static boolean matches(Note n, String query) {
         String q = normalize(query == null ? "" : query.trim());
         if (q.isEmpty()) return true;
-        String hay = normalize(n.title + "\n" + n.body);
+        String hay = haystack(n);
         for (String word : q.split("\\s+")) if (!hay.contains(word)) return false;
         return true;
+    }
+
+    /** Recherche avancée : tag:x, libellé:x, titre:x, épinglée, liste, archive, corbeille, mots libres (ET). */
+    public static boolean matchesQuery(Data d, Note n, String query) {
+        if (query == null || query.trim().isEmpty()) return true;
+        for (String raw : splitQuery(query.trim())) {
+            String tok = normalize(raw);
+            if (tok.startsWith("tag:") || tok.startsWith("#")) {
+                String want = tok.startsWith("tag:") ? tok.substring(4) : tok.substring(1);
+                boolean ok = false;
+                for (String t : extractTags(n.body)) if (normalize(t).equals(want)) ok = true;
+                if (!ok) return false;
+            } else if (tok.startsWith("libelle:") || tok.startsWith("label:")) {
+                String want = tok.substring(tok.indexOf(':') + 1);
+                boolean ok = false;
+                if (d != null) for (String lid : n.labelIds) {
+                    Label l = d.labelById(lid);
+                    if (l != null && normalize(l.name).contains(want)) ok = true;
+                }
+                if (!ok) return false;
+            } else if (tok.startsWith("titre:")) {
+                if (!normalize(n.title).contains(tok.substring(6))) return false;
+            } else if (tok.equals("epinglee") || tok.equals("epingle") || tok.equals("pinned")) {
+                if (!n.pinned) return false;
+            } else if (tok.equals("liste") || tok.equals("listes")) {
+                if (!n.hasChecklist()) return false;
+            } else if (tok.equals("archive") || tok.equals("archivee")) {
+                if (!n.archived) return false;
+            } else if (tok.equals("corbeille")) {
+                if (n.trashedAt == 0) return false;
+            } else if (tok.equals("jour") || tok.equals("journal")) {
+                if (n.dailyDate == null || n.dailyDate.isEmpty()) return false;
+            } else {
+                if (!haystack(n).contains(tok)) return false;
+            }
+        }
+        return true;
+    }
+
+    static List<String> splitQuery(String q) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder(); boolean quoted = false;
+        for (int i = 0; i < q.length(); i++) {
+            char c = q.charAt(i);
+            if (c == '"') { quoted = !quoted; continue; }
+            if (Character.isWhitespace(c) && !quoted) {
+                if (cur.length() > 0) { out.add(cur.toString()); cur.setLength(0); }
+            } else cur.append(c);
+        }
+        if (cur.length() > 0) out.add(cur.toString());
+        return out;
+    }
+
+    /** Extrait autour du premier mot libre trouvé, pour l'affichage des résultats. */
+    public static String excerpt(Note n, String query, int radius) {
+        String body = n.body == null ? "" : n.body.replace('\n', ' ');
+        if (query == null || query.trim().isEmpty()) return body.length() > radius * 2 ? body.substring(0, radius * 2) + "…" : body;
+        String hay = normalize(body);
+        for (String raw : splitQuery(query.trim())) {
+            String tok = normalize(raw);
+            if (tok.contains(":") || tok.startsWith("#")) continue;
+            int at = hay.indexOf(tok);
+            if (at < 0) continue;
+            int a = Math.max(0, at - radius), b = Math.min(body.length(), at + tok.length() + radius);
+            return (a > 0 ? "…" : "") + body.substring(a, b).trim() + (b < body.length() ? "…" : "");
+        }
+        return body.length() > radius * 2 ? body.substring(0, radius * 2) + "…" : body;
     }
 
     public static List<Note> filter(Data d, View view, String labelId, String query, Sort sort) {
@@ -131,7 +211,7 @@ public final class Core {
                 default: ok = n.trashedAt == 0 && !n.archived; break;
             }
             if (ok && labelId != null && !n.labelIds.contains(labelId)) ok = false;
-            if (ok && matches(n, query)) out.add(n);
+            if (ok && matchesQuery(d, n, query)) out.add(n);
         }
         sortNotes(out, sort, view == View.HOME && labelId == null);
         return out;
@@ -225,6 +305,7 @@ public final class Core {
               .append(",\"modifiedAt\":").append(n.modifiedAt)
               .append(",\"trashedAt\":").append(n.trashedAt)
               .append(",\"color\":").append(n.color)
+              .append(",\"dailyDate\":\"").append(esc(n.dailyDate == null ? "" : n.dailyDate)).append("\"")
               .append(",\"labelIds\":[");
             for (int j = 0; j < n.labelIds.size(); j++) {
                 if (j > 0) sb.append(',');
@@ -263,6 +344,7 @@ public final class Core {
                 Label l = new Label();
                 l.id = reqString(lm, "id"); l.name = reqString(lm, "name");
                 l.color = optInt(lm, "color", 0);
+                if (l.color < 0 || l.color >= COLOR_COUNT) l.color = 0;
                 if (l.id.isEmpty() || !ids.add("L" + l.id))
                     throw new IllegalArgumentException("id de libellé invalide ou dupliqué");
                 d.labels.add(l);
@@ -280,6 +362,16 @@ public final class Core {
             n.createdAt = optLong(nm, "createdAt"); n.modifiedAt = optLong(nm, "modifiedAt");
             n.trashedAt = optLong(nm, "trashedAt");
             n.color = optInt(nm, "color", 0);
+            Object dd = nm.get("dailyDate");
+            if (dd != null) {
+                if (!(dd instanceof String)) throw new IllegalArgumentException("dailyDate invalide");
+                n.dailyDate = (String) dd;
+                if (!n.dailyDate.isEmpty() && !n.dailyDate.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}"))
+                    n.dailyDate = "";
+            }
+            if (n.createdAt < 0) n.createdAt = 0;
+            if (n.modifiedAt < 0) n.modifiedAt = n.createdAt;
+            if (n.trashedAt < 0) n.trashedAt = 0;
             if (n.color < 0 || n.color >= COLOR_COUNT) n.color = 0;
             if (n.id.isEmpty() || !ids.add("N" + n.id))
                 throw new IllegalArgumentException("id de note invalide ou dupliqué");
@@ -288,7 +380,7 @@ public final class Core {
                 if (!(lids instanceof List)) throw new IllegalArgumentException("labelIds invalides");
                 for (Object x : (List<Object>) lids) {
                     if (!(x instanceof String)) throw new IllegalArgumentException("labelId invalide");
-                    n.labelIds.add((String) x);
+                    if (!n.labelIds.contains((String) x)) n.labelIds.add((String) x);
                 }
             }
             Object spans = nm.get("spans");
@@ -307,6 +399,8 @@ public final class Core {
             }
             d.notes.add(n);
         }
+        // libellés fantômes (référence sans libellé) : retirés, notes conservées
+        for (Note n : d.notes) n.labelIds.removeIf(lid -> d.labelById(lid) == null);
         return d;
     }
 
@@ -515,6 +609,230 @@ public final class Core {
         }
         if (d.notes.isEmpty()) throw new IllegalArgumentException("aucune note dans le fichier");
         return d;
+    }
+
+
+    // ------------------------------------------- liens, tags, graphe, journal
+
+    public static final class Link {
+        public String target = "", alias = "", heading = "";
+        public int start, end; // plage [[...]] dans le corps
+        public String display() { return alias.isEmpty() ? target : alias; }
+    }
+
+    static final Pattern LINK_PATTERN = Pattern.compile("\\[\\[([^\\[\\]\\n|#]+)(?:#([^\\[\\]\\n|]+))?(?:\\|([^\\[\\]\\n]+))?\\]\\]");
+    static final Pattern TAG_PATTERN = Pattern.compile("(?<![\\p{L}\\p{N}_/])#([\\p{L}][\\p{L}\\p{N}_\\-/]*)");
+
+    public static List<Link> extractLinks(String body) {
+        List<Link> out = new ArrayList<>();
+        if (body == null) return out;
+        Matcher m = LINK_PATTERN.matcher(body);
+        while (m.find()) {
+            Link l = new Link();
+            l.target = m.group(1).trim();
+            l.heading = m.group(2) == null ? "" : m.group(2).trim();
+            l.alias = m.group(3) == null ? "" : m.group(3).trim();
+            l.start = m.start(); l.end = m.end();
+            if (!l.target.isEmpty()) out.add(l);
+        }
+        return out;
+    }
+
+    /** Résout [[Titre]] : titre exact (accents/casse ignorés), hors corbeille, plus récente si doublons. */
+    public static Note resolveLink(Data d, String target, String excludeId) {
+        String want = normalize(target == null ? "" : target.trim());
+        Note best = null;
+        for (Note n : d.notes) {
+            if (n.trashedAt > 0 || n.id.equals(excludeId)) continue;
+            if (!normalize(n.title.trim()).equals(want)) continue;
+            if (best == null || n.modifiedAt > best.modifiedAt) best = n;
+        }
+        return best;
+    }
+
+    /** Notes (hors corbeille, hors elle-même) qui contiennent un lien vers cette note. */
+    public static List<Note> backlinks(Data d, Note note) {
+        List<Note> out = new ArrayList<>();
+        if (note.title.trim().isEmpty()) return out;
+        for (Note n : d.notes) {
+            if (n.trashedAt > 0 || n.id.equals(note.id)) continue;
+            for (Link l : extractLinks(n.body)) {
+                Note r = resolveLink(d, l.target, n.id);
+                if (r != null && r.id.equals(note.id)) { out.add(n); break; }
+            }
+        }
+        sortNotes(out, Sort.MODIFIED, false);
+        return out;
+    }
+
+    /** Renomme les liens [[ancien]] en [[nouveau]] dans toutes les notes ; spans recalés. Renvoie le nb de notes touchées. */
+    public static int renameLinks(Data d, String oldTitle, String newTitle, String excludeId) {
+        if (oldTitle == null || newTitle == null) return 0;
+        String oldN = normalize(oldTitle.trim());
+        if (oldN.isEmpty() || oldN.equals(normalize(newTitle.trim()))) return 0;
+        int touched = 0;
+        for (Note n : d.notes) {
+            if (n.id.equals(excludeId)) continue;
+            List<Link> links = extractLinks(n.body);
+            boolean changed = false;
+            // de la fin vers le début pour garder les positions valides
+            for (int i = links.size() - 1; i >= 0; i--) {
+                Link l = links.get(i);
+                if (!normalize(l.target).equals(oldN)) continue;
+                String repl = "[[" + newTitle.trim()
+                        + (l.heading.isEmpty() ? "" : "#" + l.heading)
+                        + (l.alias.isEmpty() ? "" : "|" + l.alias) + "]]";
+                int delta = repl.length() - (l.end - l.start);
+                n.body = n.body.substring(0, l.start) + repl + n.body.substring(l.end);
+                for (Span sp : n.spans) {
+                    if (sp.start >= l.end) { sp.start += delta; sp.end += delta; }
+                    else if (sp.end > l.start) sp.end = Math.max(sp.start + 1, sp.end + delta);
+                }
+                changed = true;
+            }
+            if (changed) { n.searchCache = null; touched++; }
+        }
+        return touched;
+    }
+
+    public static List<String> extractTags(String body) {
+        List<String> out = new ArrayList<>();
+        if (body == null) return out;
+        // les liens [[...#titre]] ne sont pas des tags
+        String clean = LINK_PATTERN.matcher(body).replaceAll(" ");
+        Matcher m = TAG_PATTERN.matcher(clean);
+        while (m.find()) {
+            String t = m.group(1);
+            while (t.endsWith("-") || t.endsWith("/")) t = t.substring(0, t.length() - 1);
+            if (t.isEmpty()) continue;
+            boolean seen = false;
+            for (String x : out) if (normalize(x).equals(normalize(t))) seen = true;
+            if (!seen) out.add(t);
+        }
+        return out;
+    }
+
+    /** Tags et compteurs (notes hors corbeille), triés par compteur décroissant puis nom. */
+    public static List<String[]> tagCounts(Data d) {
+        Map<String, int[]> counts = new LinkedHashMap<>();
+        Map<String, String> display = new HashMap<>();
+        for (Note n : d.notes) {
+            if (n.trashedAt > 0) continue;
+            for (String t : extractTags(n.body)) {
+                String k = normalize(t);
+                counts.computeIfAbsent(k, x -> new int[1])[0]++;
+                display.putIfAbsent(k, t);
+            }
+        }
+        List<String[]> out = new ArrayList<>();
+        for (Map.Entry<String, int[]> e : counts.entrySet())
+            out.add(new String[]{display.get(e.getKey()), String.valueOf(e.getValue()[0])});
+        out.sort((a, b) -> {
+            int c = Integer.compare(Integer.parseInt(b[1]), Integer.parseInt(a[1]));
+            return c != 0 ? c : normalize(a[0]).compareTo(normalize(b[0]));
+        });
+        return out;
+    }
+
+    /** Arêtes du graphe : paires d'ids (source, cible), liens résolus, sans doublon ni boucle. */
+    public static List<String[]> graphEdges(Data d) {
+        List<String[]> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Note n : d.notes) {
+            if (n.trashedAt > 0) continue;
+            for (Link l : extractLinks(n.body)) {
+                Note r = resolveLink(d, l.target, n.id);
+                if (r == null) continue;
+                String key = n.id + ">" + r.id;
+                if (seen.add(key)) out.add(new String[]{n.id, r.id});
+            }
+        }
+        return out;
+    }
+
+    /** Notes du graphe : les plus connectées d'abord, limitées à max (limite annoncée dans l'écran). */
+    public static List<Note> graphNotes(Data d, int max) {
+        Map<String, Integer> degree = new HashMap<>();
+        for (String[] e : graphEdges(d)) {
+            degree.merge(e[0], 1, Integer::sum);
+            degree.merge(e[1], 1, Integer::sum);
+        }
+        List<Note> out = new ArrayList<>();
+        for (Note n : d.notes) if (n.trashedAt == 0 && !n.isEmpty()) out.add(n);
+        out.sort((a, b) -> {
+            int c = Integer.compare(degree.getOrDefault(b.id, 0), degree.getOrDefault(a.id, 0));
+            return c != 0 ? c : Long.compare(b.modifiedAt, a.modifiedAt);
+        });
+        if (out.size() > max) out = new ArrayList<>(out.subList(0, max));
+        return out;
+    }
+
+    /** Trouve ou crée la note du jour (clé yyyy-MM-dd). Renvoie la note ; created[0] dit si créée. */
+    public static Note dailyNote(Data d, String dateKey, String title, String body, long now, boolean[] created) {
+        for (Note n : d.notes)
+            if (dateKey.equals(n.dailyDate) && n.trashedAt == 0) {
+                if (created != null) created[0] = false;
+                return n;
+            }
+        Note n = new Note();
+        n.title = title; n.body = body; n.dailyDate = dateKey;
+        n.createdAt = now; n.modifiedAt = now;
+        d.notes.add(n);
+        if (created != null) created[0] = true;
+        return n;
+    }
+
+    public static final class Template {
+        public String name, title, body;
+        Template(String name, String title, String body) { this.name = name; this.title = title; this.body = body; }
+    }
+
+    public static List<Template> templates() {
+        List<Template> out = new ArrayList<>();
+        out.add(new Template("Réunion", "Réunion — {{date}}",
+                "Participants\n• \n\nOrdre du jour\n• \n\nDécisions\n☐ \n\nÀ suivre\n☐ "));
+        out.add(new Template("Projet", "Projet — ",
+                "Objectif\n\nÉtapes\n☐ \n☐ \n\nNotes liées (tape [[ pour lier une note)\n\n#projet"));
+        out.add(new Template("Journal", "Journal — {{date}}",
+                "Aujourd'hui\n\nGratitude\n• \n\nDemain\n☐ \n\n#journal"));
+        out.add(new Template("Idée", "Idée — ",
+                "Le problème\n\nL'idée\n\nPremier pas\n☐ \n\n#idée"));
+        return out;
+    }
+
+    public static String renderTemplate(String text, String dateLabel) {
+        return text == null ? "" : text.replace("{{date}}", dateLabel);
+    }
+
+    /** Sommaire : lignes en titre de section (span H), avec leur position dans le corps. */
+    public static List<Object[]> outline(Note n) {
+        List<Object[]> out = new ArrayList<>();
+        String[] lines = n.body.split("\n", -1);
+        int offset = 0;
+        for (String line : lines) {
+            int lineStart = offset, lineEnd = offset + line.length();
+            offset = lineEnd + 1;
+            if (line.trim().isEmpty()) continue;
+            for (Span s : n.spans)
+                if (s.type.equals("H") && s.start <= lineStart && s.end >= lineEnd) {
+                    out.add(new Object[]{stripPrefix(line).trim(), lineStart});
+                    break;
+                }
+        }
+        return out;
+    }
+
+    public static int wordCount(String text) {
+        if (text == null || text.trim().isEmpty()) return 0;
+        int c = 0;
+        for (String w : text.trim().split("\\s+")) if (!w.isEmpty()) c++;
+        return c;
+    }
+
+    /** Temps de lecture estimé en minutes (200 mots/min, minimum 1 si du texte). */
+    public static int readingMinutes(String text) {
+        int w = wordCount(text);
+        return w == 0 ? 0 : Math.max(1, (int) Math.ceil(w / 200.0));
     }
 
     // ------------------------------------------------------------ JSON parseur

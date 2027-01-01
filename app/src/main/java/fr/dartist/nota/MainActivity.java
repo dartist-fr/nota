@@ -8,7 +8,11 @@ import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -23,7 +27,11 @@ import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.method.LinkMovementMethod;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.ClickableSpan;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.UnderlineSpan;
 import android.text.style.RelativeSizeSpan;
 import android.text.style.StrikethroughSpan;
 import android.text.style.StyleSpan;
@@ -66,8 +74,8 @@ import fr.dartist.nota.Core.Span;
 
 /** Nota — notes locales, sans compte ni publicité. Interface en français. */
 public class MainActivity extends Activity {
-    static final String VERSION = "0.1.1";
-    static final int VERSION_CODE = 2;
+    static final String VERSION = "0.2.0";
+    static final int VERSION_CODE = 3;
     static final int REQ_EXPORT_JSON = 11, REQ_EXPORT_MD = 12, REQ_IMPORT = 13;
     static final int RENDER_STEP = 200;
 
@@ -90,6 +98,7 @@ public class MainActivity extends Activity {
     String screen = "home"; // home, editor, settings, labels
     Core.View filterView = Core.View.HOME;
     String filterLabelId = null;
+    String filterTag = null;
     String query = "";
     Sort sort = Sort.MODIFIED;
     boolean grid = true;
@@ -116,7 +125,11 @@ public class MainActivity extends Activity {
 
     // éditeur
     EditText titleEdit, bodyEdit;
-    TextView savedLabel;
+    TextView savedLabel, statsLabel;
+    FrameLayout editorFrame;
+    ScrollView editorScroll;
+    LinearLayout infoBox, suggestBar;
+    String lastKnownTitle = "";
     Set<String> pendingStyles = new HashSet<>();
     boolean applyingSpan = false;
     Runnable autosave;
@@ -167,9 +180,10 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() {
         if (!selection.isEmpty()) { selection.clear(); showHome(true); return; }
         if ("editor".equals(screen)) { closeEditor(); return; }
-        if ("settings".equals(screen) || "labels".equals(screen)) { showHome(true); return; }
-        if (filterView != Core.View.HOME || filterLabelId != null) {
-            filterView = Core.View.HOME; filterLabelId = null; showHome(false); return;
+        if ("settings".equals(screen) || "labels".equals(screen)
+                || "tags".equals(screen) || "graph".equals(screen)) { showHome(true); return; }
+        if (filterView != Core.View.HOME || filterLabelId != null || filterTag != null) {
+            filterView = Core.View.HOME; filterLabelId = null; filterTag = null; showHome(false); return;
         }
         super.onBackPressed();
     }
@@ -184,27 +198,46 @@ public class MainActivity extends Activity {
         try {
             byte[] bytes = readAll(new FileInputStream(f));
             data = Core.fromJson(new String(bytes, StandardCharsets.UTF_8));
+            return;
         } catch (Exception e) {
-            // jamais de perte silencieuse : on garde une copie du fichier illisible
+            // jamais de perte silencieuse : copie du fichier illisible conservée
             try {
                 File backup = new File(getFilesDir(), "nota-illisible-" + System.currentTimeMillis() + ".json");
                 copyFile(f, backup);
             } catch (Exception ignored) {}
-            data = new Data();
-            handler.post(() -> showMessage("Fichier de notes illisible : copie de secours conservée, Nota repart à vide."));
         }
+        // repli sur la dernière sauvegarde saine (.bak) avant de repartir à vide
+        File bak = new File(getFilesDir(), "nota.json.bak");
+        if (bak.exists()) {
+            try {
+                data = Core.fromJson(new String(readAll(new FileInputStream(bak)), StandardCharsets.UTF_8));
+                handler.post(() -> showMessage("Fichier de notes illisible : dernière sauvegarde saine restaurée."));
+                return;
+            } catch (Exception ignored) {}
+        }
+        data = new Data();
+        handler.post(() -> showMessage("Fichier de notes illisible : copie de secours conservée, Nota repart à vide."));
     }
 
     void saveData() {
         try {
+            byte[] bytes = Core.toJson(data).getBytes(StandardCharsets.UTF_8);
             File tmp = new File(getFilesDir(), "nota.json.tmp");
             try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(Core.toJson(data).getBytes(StandardCharsets.UTF_8));
+                out.write(bytes);
+                out.getFD().sync(); // sur le disque avant le renommage
             }
-            if (!tmp.renameTo(dataFile())) {
-                try (FileOutputStream out = new FileOutputStream(dataFile())) {
-                    out.write(Core.toJson(data).getBytes(StandardCharsets.UTF_8));
+            File target = dataFile();
+            File bak = new File(getFilesDir(), "nota.json.bak");
+            if (target.exists()) copyFile(target, bak); // dernière version saine
+            if (!tmp.renameTo(target)) {
+                // renommage impossible : écriture directe, le .bak reste le filet
+                try (FileOutputStream out = new FileOutputStream(target)) {
+                    out.write(bytes);
+                    out.getFD().sync();
                 }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
             }
         } catch (Exception e) {
             showMessage("Échec d'enregistrement local : " + e.getMessage());
@@ -214,13 +247,13 @@ public class MainActivity extends Activity {
     static byte[] readAll(InputStream in) throws Exception {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192]; int r;
-        try (InputStream i = in) { while ((r = i.read(buf)) > 0) bos.write(buf, 0, r); }
+        try (InputStream i = in) { while ((r = i.read(buf)) != -1) bos.write(buf, 0, r); }
         return bos.toByteArray();
     }
     static void copyFile(File a, File b) throws Exception {
         try (InputStream in = new FileInputStream(a); OutputStream out = new FileOutputStream(b)) {
             byte[] buf = new byte[8192]; int r;
-            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            while ((r = in.read(buf)) != -1) out.write(buf, 0, r);
         }
     }
 
@@ -264,9 +297,15 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    int onAccent() {
+        double lum = (0.299 * Color.red(accent) + 0.587 * Color.green(accent)
+                + 0.114 * Color.blue(accent)) / 255.0;
+        return lum > 0.62 ? 0xFF191B26 : Color.WHITE;
+    }
+
     TextView chip(String label, boolean active) {
-        TextView t = text(label, 13.5f, active ? Color.WHITE : ink, active);
-        t.setPadding(dp(14), dp(8), dp(14), dp(8));
+        TextView t = text(label, 13.5f, active ? onAccent() : ink, active);
+        t.setPadding(dp(14), dp(11), dp(14), dp(11));
         t.setBackground(rounded(active ? accent : surface, 999, border, active ? 0 : 1));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -280,10 +319,94 @@ public class MainActivity extends Activity {
         t.setGravity(Gravity.CENTER);
         t.setContentDescription(desc);
         t.setBackground(rounded(surface, 999, border, 1));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(46));
         lp.leftMargin = dp(8);
         t.setLayoutParams(lp);
         return t;
+    }
+
+    /** Icône dessinée maison (pas d'émoji) : pin, palette, tag, menu, retour, graphe, calendrier, palette d'actions, plus. */
+    final class IconView extends View {
+        final String kind; boolean active;
+        IconView(String kind, boolean active) { super(MainActivity.this); this.kind = kind; this.active = active; }
+        @Override protected void onDraw(Canvas cv) {
+            float w = getWidth(), h = getHeight(), cx = w / 2f, cy = h / 2f, u = Math.min(w, h) / 24f;
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.9f * u);
+            p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND);
+            p.setColor(active ? accent : ink);
+            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setStyle(Paint.Style.FILL); fill.setColor(active ? accent : ink);
+            switch (kind) {
+                case "pin": {
+                    Path path = new Path();
+                    path.moveTo(cx - 5 * u, cy - 8 * u); path.lineTo(cx + 5 * u, cy - 8 * u);
+                    path.lineTo(cx + 3 * u, cy - 1 * u); path.lineTo(cx + 7 * u, cy + 3 * u);
+                    path.lineTo(cx + 1.5f * u, cy + 3 * u); path.lineTo(cx, cy + 9 * u);
+                    path.lineTo(cx - 1.5f * u, cy + 3 * u); path.lineTo(cx - 7 * u, cy + 3 * u);
+                    path.lineTo(cx - 3 * u, cy - 1 * u); path.close();
+                    if (active) cv.drawPath(path, fill); else cv.drawPath(path, p);
+                    break; }
+                case "palette":
+                    cv.drawCircle(cx, cy, 8 * u, p);
+                    cv.drawCircle(cx - 3.5f * u, cy - 3 * u, 1.6f * u, fill);
+                    cv.drawCircle(cx + 3.5f * u, cy - 3 * u, 1.6f * u, fill);
+                    cv.drawCircle(cx, cy + 3.5f * u, 1.6f * u, fill);
+                    break;
+                case "tag": {
+                    Path path = new Path();
+                    path.moveTo(cx - 8 * u, cy - 3 * u); path.lineTo(cx - 3 * u, cy - 8 * u);
+                    path.lineTo(cx + 8 * u, cy - 8 * u); path.lineTo(cx + 8 * u, cy + 3 * u);
+                    path.lineTo(cx - 3 * u, cy + 8 * u); path.close();
+                    cv.drawPath(path, p);
+                    cv.drawCircle(cx + 4.5f * u, cy - 4.5f * u, 1.7f * u, fill);
+                    break; }
+                case "menu":
+                    for (int i = -1; i <= 1; i++) cv.drawCircle(cx, cy + i * 5.5f * u, 1.8f * u, fill);
+                    break;
+                case "back":
+                    cv.drawLine(cx + 5 * u, cy - 7 * u, cx - 5 * u, cy, p);
+                    cv.drawLine(cx - 5 * u, cy, cx + 5 * u, cy + 7 * u, p);
+                    break;
+                case "graph": {
+                    float[][] pts = {{-6,-5},{5,-7},{7,4},{-4,7},{0,0}};
+                    int[][] edges = {{0,4},{1,4},{2,4},{3,4},{0,1},{2,3}};
+                    for (int[] e : edges) cv.drawLine(cx + pts[e[0]][0] * u, cy + pts[e[0]][1] * u,
+                            cx + pts[e[1]][0] * u, cy + pts[e[1]][1] * u, p);
+                    for (float[] pt : pts) cv.drawCircle(cx + pt[0] * u, cy + pt[1] * u, 2.4f * u, fill);
+                    break; }
+                case "calendar":
+                    cv.drawRoundRect(new RectF(cx - 8 * u, cy - 7 * u, cx + 8 * u, cy + 8 * u), 2.5f * u, 2.5f * u, p);
+                    cv.drawLine(cx - 8 * u, cy - 2 * u, cx + 8 * u, cy - 2 * u, p);
+                    cv.drawLine(cx - 4 * u, cy - 10 * u, cx - 4 * u, cy - 5 * u, p);
+                    cv.drawLine(cx + 4 * u, cy - 10 * u, cx + 4 * u, cy - 5 * u, p);
+                    cv.drawCircle(cx, cy + 3.5f * u, 1.8f * u, fill);
+                    break;
+                case "command":
+                    cv.drawRoundRect(new RectF(cx - 8 * u, cy - 8 * u, cx + 8 * u, cy + 8 * u), 4 * u, 4 * u, p);
+                    cv.drawLine(cx - 4 * u, cy - 2.5f * u, cx - 1 * u, cy, p);
+                    cv.drawLine(cx - 1 * u, cy, cx - 4 * u, cy + 2.5f * u, p);
+                    cv.drawLine(cx + 1.5f * u, cy + 3 * u, cx + 4.5f * u, cy + 3 * u, p);
+                    break;
+                default:
+                    cv.drawLine(cx, cy - 7 * u, cx, cy + 7 * u, p);
+                    cv.drawLine(cx - 7 * u, cy, cx + 7 * u, cy, p);
+            }
+        }
+    }
+
+    View iconBtnDrawn(String kind, String desc, boolean active) {
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setContentDescription(desc);
+        wrap.setBackground(rounded(surface, 999, active ? accent : border, active ? 2 : 1));
+        IconView icon = new IconView(kind, active);
+        icon.setLayoutParams(new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        wrap.addView(icon);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        lp.leftMargin = dp(8);
+        wrap.setLayoutParams(lp);
+        wrap.setClickable(true); wrap.setFocusable(true);
+        return wrap;
     }
 
     LinearLayout column(int pad) {
@@ -378,7 +501,9 @@ public class MainActivity extends Activity {
 
     void dialogOption(LinearLayout box, Dialog dlg, String label, Runnable action) {
         TextView t = text(label, 16, ink, false);
-        t.setPadding(dp(6), dp(13), dp(6), dp(13));
+        t.setPadding(dp(6), dp(14), dp(6), dp(14));
+        t.setMinHeight(dp(48));
+        t.setGravity(Gravity.CENTER_VERTICAL);
         t.setOnClickListener(v -> { dlg.dismiss(); action.run(); });
         box.addView(t);
     }
@@ -486,6 +611,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------- accueil
 
     String homeTitle() {
+        if (filterTag != null) return "#" + filterTag;
         if (filterLabelId != null) {
             Label l = data.labelById(filterLabelId);
             return l == null ? "Nota" : l.name;
@@ -511,17 +637,28 @@ public class MainActivity extends Activity {
             page.addView(selectionBar());
         } else {
             LinearLayout head = row();
-            TextView title = text(homeTitle(), 27, ink, true);
+            TextView title = text(homeTitle(), 25, ink, true);
+            title.setMaxLines(1);
             title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             head.addView(title);
-            TextView menu = iconBtn("⋮", "Menu");
+            View daily = iconBtnDrawn("calendar", "Note du jour", false);
+            daily.setOnClickListener(v -> openDailyNote());
+            head.addView(daily);
+            View graph = iconBtnDrawn("graph", "Graphe des notes", false);
+            graph.setOnClickListener(v -> showGraph());
+            head.addView(graph);
+            View palette = iconBtnDrawn("command", "Palette d'actions", false);
+            palette.setOnClickListener(v -> commandPalette());
+            head.addView(palette);
+            View menu = iconBtnDrawn("menu", "Menu", false);
             menu.setOnClickListener(v -> homeMenu());
             head.addView(menu);
             page.addView(head);
             page.addView(spacer(12));
             // recherche
             EditText search = new EditText(this);
-            search.setHint("Rechercher une note…");
+            search.setHint("Rechercher… (tag:, libellé:, épinglée, liste)");
+            search.setContentDescription("Rechercher une note");
             search.setText(query);
             search.setTextColor(ink); search.setHintTextColor(muted);
             search.setSingleLine(true);
@@ -545,15 +682,21 @@ public class MainActivity extends Activity {
             hsv.setHorizontalScrollBarEnabled(false);
             LinearLayout chips = row();
             chips.addView(filterChip("Tout", filterView == Core.View.HOME && filterLabelId == null,
-                    () -> { filterView = Core.View.HOME; filterLabelId = null; showHome(false); }));
+                    () -> { filterView = Core.View.HOME; filterLabelId = null; filterTag = null; showHome(false); }));
             chips.addView(filterChip("Épinglées", filterView == Core.View.PINNED,
-                    () -> { filterView = Core.View.PINNED; filterLabelId = null; showHome(false); }));
+                    () -> { filterView = Core.View.PINNED; filterLabelId = null; filterTag = null; showHome(false); }));
             chips.addView(filterChip("Listes", filterView == Core.View.LISTS,
-                    () -> { filterView = Core.View.LISTS; filterLabelId = null; showHome(false); }));
+                    () -> { filterView = Core.View.LISTS; filterLabelId = null; filterTag = null; showHome(false); }));
             for (Label l : data.labels) {
                 final Label lab = l;
-                chips.addView(filterChip(l.name, l.id.equals(filterLabelId),
-                        () -> { filterView = Core.View.HOME; filterLabelId = lab.id; showHome(false); }));
+                chips.addView(filterChip(l.name, l.id.equals(filterLabelId) && filterTag == null,
+                        () -> { filterView = Core.View.HOME; filterLabelId = lab.id; filterTag = null; showHome(false); }));
+            }
+            java.util.List<String[]> tags = Core.tagCounts(data);
+            for (int i = 0; i < Math.min(tags.size(), 12); i++) {
+                final String tag = tags.get(i)[0];
+                chips.addView(filterChip("#" + tag, tag.equals(filterTag),
+                        () -> { filterView = Core.View.HOME; filterLabelId = null; filterTag = tag; showHome(false); }));
             }
             hsv.addView(chips);
             page.addView(hsv);
@@ -586,6 +729,7 @@ public class MainActivity extends Activity {
             lp.rightMargin = dp(20); lp.bottomMargin = dp(24);
             fab.setLayoutParams(lp);
             fab.setOnClickListener(v -> newNote());
+            fab.setOnLongClickListener(v -> { commandPalette(); return true; });
             frame.addView(fab);
         }
         setScreen(frame, !keepScroll);
@@ -611,6 +755,11 @@ public class MainActivity extends Activity {
     void fillCards(LinearLayout box) {
         box.removeAllViews();
         List<Note> notes = Core.filter(data, filterView, filterLabelId, query, sort);
+        if (filterTag != null) {
+            String want = Core.normalize(filterTag);
+            notes.removeIf(n -> Core.extractTags(n.body).stream()
+                    .noneMatch(t -> Core.normalize(t).equals(want)));
+        }
         if (notes.isEmpty()) {
             TextView empty = text(emptyMessage(), 16, muted, false);
             empty.setGravity(Gravity.CENTER);
@@ -626,8 +775,13 @@ public class MainActivity extends Activity {
             left.setPadding(0, 0, dp(5), 0); right.setPadding(dp(5), 0, 0, 0);
             left.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             right.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            for (int i = 0; i < shown; i++)
-                (i % 2 == 0 ? left : right).addView(noteCard(notes.get(i)));
+            long leftH = 0, rightH = 0;
+            for (int i = 0; i < shown; i++) {
+                Note n = notes.get(i);
+                long est = 60 + Math.min(400, n.body.length() / 2) + n.title.length();
+                if (leftH <= rightH) { left.addView(noteCard(n)); leftH += est; }
+                else { right.addView(noteCard(n)); rightH += est; }
+            }
             cols.addView(left); cols.addView(right);
             box.addView(cols);
         } else {
@@ -655,6 +809,7 @@ public class MainActivity extends Activity {
             case ARCHIVE: return "L'archive est vide.";
             case TRASH: return "La corbeille est vide.";
             default:
+                if (filterTag != null) return "Aucune note avec le tag #" + filterTag + ".";
                 return filterLabelId != null ? "Aucune note avec ce libellé."
                         : "Aucune note pour l'instant.\nTouche + pour écrire la première.";
         }
@@ -687,12 +842,56 @@ public class MainActivity extends Activity {
             head.addView(sp);
         }
         if (selected) head.addView(text("✓", 17, accent, true));
-        else if (n.pinned) head.addView(text("📌", 13, muted, false));
+        else if (n.pinned) {
+            IconView pinIcon = new IconView("pin", true);
+            pinIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(17), dp(17)));
+            pinIcon.setContentDescription("Épinglée");
+            head.addView(pinIcon);
+        }
         if (head.getChildCount() > 1 || !n.title.trim().isEmpty()) {
             card.addView(head);
             card.addView(spacer(5));
         }
         addBodyPreview(card, n);
+        if (!query.trim().isEmpty() && filterView != Core.View.TRASH) {
+            String ex = Core.excerpt(n, query, 55);
+            if (!ex.trim().isEmpty()) {
+                card.addView(spacer(7));
+                TextView exView = new TextView(this);
+                exView.setText(highlightExcerpt(ex, query));
+                exView.setTextSize(13); exView.setTextColor(muted);
+                exView.setMaxLines(2);
+                exView.setBackground(rounded(surface2, 12, 0, 0));
+                exView.setPadding(dp(10), dp(7), dp(10), dp(7));
+                card.addView(exView);
+            }
+        }
+        // tags
+        java.util.List<String> noteTags = Core.extractTags(n.body);
+        if (!noteTags.isEmpty()) {
+            card.addView(spacer(8));
+            HorizontalScrollView thsv = new HorizontalScrollView(this);
+            thsv.setHorizontalScrollBarEnabled(false);
+            LinearLayout tchips = row();
+            for (String tag : noteTags) {
+                TextView c = text("#" + tag, 11.5f, accent, true);
+                c.setPadding(dp(9), dp(5), dp(9), dp(5));
+                c.setBackground(rounded(surface2, 999, 0, 0));
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.rightMargin = dp(6);
+                c.setLayoutParams(clp);
+                c.setContentDescription("Filtrer par le tag " + tag);
+                c.setOnClickListener(v -> {
+                    if (!selection.isEmpty()) { card.performClick(); return; }
+                    filterView = Core.View.HOME; filterLabelId = null; filterTag = tag;
+                    showHome(false);
+                });
+                tchips.addView(c);
+            }
+            thsv.addView(tchips);
+            card.addView(thsv);
+        }
         // libellés
         if (!n.labelIds.isEmpty()) {
             card.addView(spacer(8));
@@ -754,7 +953,7 @@ public class MainActivity extends Activity {
             boolean check = line.startsWith(Core.CHECK_OFF) || line.startsWith(Core.CHECK_ON);
             if (check) {
                 flushBlock(card, n, block, blockStart);
-                block.setLength(0);
+                block.setLength(0); blockStart = lineStart;
                 final int lineIndex = i;
                 boolean done = line.startsWith(Core.CHECK_ON);
                 LinearLayout r = row();
@@ -785,8 +984,8 @@ public class MainActivity extends Activity {
                 shownLines++;
             } else {
                 if (block.length() == 0) blockStart = lineStart;
-                if (block.length() > 0) block.append('\n');
-                block.append(line);
+                block.setLength(0);
+                block.append(n.body, blockStart, lineStart + line.length());
                 shownLines++;
             }
         }
@@ -819,6 +1018,14 @@ public class MainActivity extends Activity {
             if (s.type.equals("H"))
                 ss.setSpan(new StyleSpan(Typeface.BOLD), a - from, b - from, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
+        String slice = n.body.substring(from, to);
+        for (Core.Link l : Core.extractLinks(slice)) {
+            ss.setSpan(new ForegroundColorSpan(accent), l.start, l.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ss.setSpan(new UnderlineSpan(), l.start, l.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        java.util.regex.Matcher tm = Core.TAG_PATTERN.matcher(slice);
+        while (tm.find())
+            ss.setSpan(new ForegroundColorSpan(accent), tm.start(), tm.end(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         if (strike && ss.length() > 0)
             ss.setSpan(new StrikethroughSpan(), 0, ss.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return ss;
@@ -841,7 +1048,7 @@ public class MainActivity extends Activity {
             bar.addView(selAction("Restaurer", () -> bulkRestore()));
             bar.addView(selAction("Supprimer", () -> bulkDeleteForever()));
         } else {
-            bar.addView(selAction("📌", () -> bulkTogglePin()));
+            bar.addView(selAction("Épingler", () -> bulkTogglePin()));
             bar.addView(selAction("Archiver", () -> bulkArchive()));
             bar.addView(selAction("Corbeille", () -> bulkTrash()));
         }
@@ -852,7 +1059,8 @@ public class MainActivity extends Activity {
     }
     TextView selAction(String label, Runnable action) {
         TextView t = text(label, 14.5f, accent, true);
-        t.setPadding(dp(10), dp(8), dp(10), dp(8));
+        t.setPadding(dp(10), dp(13), dp(10), dp(13));
+        t.setContentDescription(label);
         t.setOnClickListener(v -> action.run());
         return t;
     }
@@ -942,8 +1150,13 @@ public class MainActivity extends Activity {
     void homeMenu() {
         Dialog dlg = makeDialog(null);
         LinearLayout box = dialogBox(dlg);
-        dialogOption(box, dlg, "Archive", () -> { filterView = Core.View.ARCHIVE; filterLabelId = null; showHome(false); });
-        dialogOption(box, dlg, "Corbeille", () -> { filterView = Core.View.TRASH; filterLabelId = null; showHome(false); });
+        dialogOption(box, dlg, "Note du jour", this::openDailyNote);
+        dialogOption(box, dlg, "Nouvelle note depuis un modèle", this::templatesDialog);
+        dialogOption(box, dlg, "Graphe des notes", this::showGraph);
+        dialogOption(box, dlg, "Palette d'actions", this::commandPalette);
+        dialogOption(box, dlg, "Tags", this::showTags);
+        dialogOption(box, dlg, "Archive", () -> { filterView = Core.View.ARCHIVE; filterLabelId = null; filterTag = null; showHome(false); });
+        dialogOption(box, dlg, "Corbeille", () -> { filterView = Core.View.TRASH; filterLabelId = null; filterTag = null; showHome(false); });
         dialogOption(box, dlg, "Libellés", this::showLabels);
         dialogOption(box, dlg, "Tri : " + sortName(sort), this::sortDialog);
         dialogOption(box, dlg, grid ? "Affichage : grille" : "Affichage : liste", () -> {
@@ -978,6 +1191,14 @@ public class MainActivity extends Activity {
 
     static final class HeadingSpan extends RelativeSizeSpan {
         HeadingSpan() { super(1.35f); }
+        @Override public void updateDrawState(android.text.TextPaint ds) {
+            super.updateDrawState(ds);
+            ds.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+        @Override public void updateMeasureState(android.text.TextPaint ds) {
+            super.updateMeasureState(ds);
+            ds.setTypeface(Typeface.DEFAULT_BOLD);
+        }
     }
 
     void newNote() {
@@ -996,35 +1217,39 @@ public class MainActivity extends Activity {
         if (n == null) { showHome(true); return; }
         screen = "editor"; editingId = id; editingIsNew = isNew;
         pendingStyles.clear();
+        lastKnownTitle = n.title;
         FrameLayout frame = new FrameLayout(this);
+        editorFrame = frame;
         frame.setBackgroundColor(noteFill(n));
         LinearLayout page = column(0);
         page.setPadding(dp(16), dp(12), dp(16), dp(10));
 
         LinearLayout head = row();
-        TextView back = iconBtn("←", "Retour");
-        back.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+        View back = iconBtnDrawn("back", "Retour", false);
+        back.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
         back.setOnClickListener(v -> closeEditor());
         head.addView(back);
         View sp = new View(this);
         sp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
         head.addView(sp);
-        TextView pin = iconBtn(n.pinned ? "📌" : "📍", n.pinned ? "Désépingler" : "Épingler");
+        View pin = iconBtnDrawn("pin", n.pinned ? "Désépingler" : "Épingler", n.pinned);
         pin.setOnClickListener(v -> {
             n.pinned = !n.pinned; saveData();
-            pin.setText(n.pinned ? "📌" : "📍");
-            pin.setContentDescription(n.pinned ? "Désépingler" : "Épingler");
+            openEditorKeepCursor(id);
         });
         head.addView(pin);
-        TextView color = iconBtn("🎨", "Couleur");
+        View color = iconBtnDrawn("palette", "Couleur", false);
         color.setOnClickListener(v -> colorDialog(n.color, idx -> {
-            saveEditor(false); n.color = idx; saveData(); openEditor(id, editingIsNew);
+            n.color = idx; saveData();
+            // sans réouvrir l'éditeur : curseur et défilement conservés
+            if (editorFrame != null) editorFrame.setBackgroundColor(noteFill(n));
+            root.setBackgroundColor(noteFill(n));
         }));
         head.addView(color);
-        TextView labels = iconBtn("🏷", "Libellés");
+        View labels = iconBtnDrawn("tag", "Libellés", false);
         labels.setOnClickListener(v -> labelPicker(n));
         head.addView(labels);
-        TextView menu = iconBtn("⋮", "Plus d'actions");
+        View menu = iconBtnDrawn("menu", "Plus d'actions", false);
         menu.setOnClickListener(v -> editorMenu(n));
         head.addView(menu);
         page.addView(head);
@@ -1077,19 +1302,35 @@ public class MainActivity extends Activity {
             }
             return false;
         });
-        scroll.addView(bodyEdit);
+        bodyEdit.setMovementMethod(LinkMovementMethod.getInstance());
+        LinearLayout scrollContent = column(0);
+        scrollContent.addView(bodyEdit);
+        infoBox = column(0);
+        scrollContent.addView(infoBox);
+        editorScroll = scroll;
+        scroll.addView(scrollContent);
         scroll.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         page.addView(scroll);
 
+        suggestBar = row();
+        suggestBar.setVisibility(View.GONE);
+        page.addView(suggestBar);
+        LinearLayout meta = row();
         savedLabel = text(savedText(n), 12, muted, false);
-        page.addView(savedLabel);
+        savedLabel.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        meta.addView(savedLabel);
+        statsLabel = text(statsText(n.body), 12, muted, false);
+        meta.addView(statsLabel);
+        page.addView(meta);
         page.addView(spacer(6));
         page.addView(toolbar(n));
         frame.addView(page);
         setScreen(frame, true);
         root.setBackgroundColor(noteFill(n));
 
+        refreshDynamicSpans();
+        refreshEditorInfo(n);
         TextWatcher watcher = new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) {
@@ -1101,7 +1342,13 @@ public class MainActivity extends Activity {
                     applyingSpan = false;
                 }
             }
-            public void afterTextChanged(Editable s) { scheduleAutosave(); }
+            public void afterTextChanged(Editable s) {
+                scheduleAutosave();
+                if (s == bodyEdit.getText()) {
+                    if (statsLabel != null) statsLabel.setText(statsText(s.toString()));
+                    handler.post(() -> { refreshDynamicSpans(); updateLinkSuggestions(); });
+                }
+            }
         };
         titleEdit.addTextChangedListener(watcher);
         bodyEdit.addTextChangedListener(watcher);
@@ -1130,8 +1377,6 @@ public class MainActivity extends Activity {
             int a = clamp(s.start, 0, ed.length()), b = clamp(s.end, a, ed.length());
             if (a >= b) continue;
             ed.setSpan(makeSpan(s.type), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            if (s.type.equals("H"))
-                ed.setSpan(new StyleSpan(Typeface.BOLD), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
     }
     List<Span> extractSpans(Editable ed) {
@@ -1147,11 +1392,7 @@ public class MainActivity extends Activity {
             String type = st.getStyle() == Typeface.BOLD ? "B"
                     : st.getStyle() == Typeface.ITALIC ? "I" : null;
             if (type == null) continue;
-            // le gras décoratif d'un titre n'est pas un gras utilisateur
-            boolean decorative = false;
-            if (type.equals("B"))
-                for (int[] r : headingRanges) if (r[0] == a && r[1] == b) decorative = true;
-            if (!decorative) out.add(new Span(a, b, type));
+            out.add(new Span(a, b, type));
         }
         return out;
     }
@@ -1172,6 +1413,15 @@ public class MainActivity extends Activity {
         TextView check = toolBtn("☐ Liste", "Liste à cocher", null, false, false);
         check.setOnClickListener(v -> toggleLinePrefix(Core.CHECK_OFF));
         bar.addView(check);
+        TextView link = toolBtn("[[ Lien ]]", "Lier une note", null, false, false);
+        link.setOnClickListener(v -> insertAtCursor("[[", "]]"));
+        bar.addView(link);
+        TextView tag = toolBtn("# Tag", "Ajouter un tag", null, false, false);
+        tag.setOnClickListener(v -> insertAtCursor("#", ""));
+        bar.addView(tag);
+        TextView outline = toolBtn("Sommaire", "Sommaire de la note", null, false, false);
+        outline.setOnClickListener(v -> outlineDialog());
+        bar.addView(outline);
         hsv.addView(bar);
         LinearLayout wrap = column(0);
         wrap.addView(hsv);
@@ -1265,15 +1515,10 @@ public class MainActivity extends Activity {
         for (HeadingSpan h : ed.getSpans(0, ed.length(), HeadingSpan.class)) {
             if (ed.getSpanStart(h) <= lineStart && ed.getSpanEnd(h) >= lineEnd) {
                 ed.removeSpan(h); isHeading = true;
-                for (StyleSpan st : ed.getSpans(0, ed.length(), StyleSpan.class))
-                    if (st.getStyle() == Typeface.BOLD
-                            && ed.getSpanStart(st) == lineStart && ed.getSpanEnd(st) == lineEnd)
-                        ed.removeSpan(st);
             }
         }
         if (!isHeading) {
             ed.setSpan(new HeadingSpan(), lineStart, lineEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ed.setSpan(new StyleSpan(Typeface.BOLD), lineStart, lineEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         applyingSpan = false;
         scheduleAutosave();
@@ -1303,7 +1548,7 @@ public class MainActivity extends Activity {
     void scheduleAutosave() {
         if (autosave != null) handler.removeCallbacks(autosave);
         autosave = () -> saveEditor(true);
-        handler.postDelayed(autosave, 450);
+        handler.postDelayed(autosave, 700);
     }
 
     void saveEditor(boolean updateLabel) {
@@ -1316,8 +1561,16 @@ public class MainActivity extends Activity {
         boolean changed = !title.equals(n.title) || !body.equals(n.body)
                 || !spansKey(spans).equals(spansKey(n.spans));
         n.title = title; n.body = body; n.spans = spans;
-        if (changed) n.modifiedAt = System.currentTimeMillis();
-        saveData();
+        if (changed) {
+            n.modifiedAt = System.currentTimeMillis();
+            // renommage : les [[liens]] qui visaient l'ancien titre suivent
+            if (!title.trim().isEmpty() && !lastKnownTitle.trim().isEmpty()
+                    && !Core.normalize(lastKnownTitle.trim()).equals(Core.normalize(title.trim()))) {
+                Core.renameLinks(data, lastKnownTitle, title, n.id);
+            }
+            if (!title.trim().isEmpty()) lastKnownTitle = title;
+            saveData();
+        }
         if (updateLabel && savedLabel != null) savedLabel.setText(savedText(n));
     }
 
@@ -1331,7 +1584,9 @@ public class MainActivity extends Activity {
         if (autosave != null) handler.removeCallbacks(autosave);
         saveEditor(false);
         Note n = editingId == null ? null : data.byId(editingId);
-        if (n != null && editingIsNew && n.isEmpty()) {
+        if (n != null && editingIsNew && n.isEmpty() && !n.pinned
+                && n.labelIds.isEmpty() && n.color == 0
+                && (n.dailyDate == null || n.dailyDate.isEmpty())) {
             data.notes.remove(n);
             saveData();
         }
@@ -1342,6 +1597,19 @@ public class MainActivity extends Activity {
     void editorMenu(Note n) {
         Dialog dlg = makeDialog(null);
         LinearLayout box = dialogBox(dlg);
+        dialogOption(box, dlg, "Sommaire de la note", this::outlineDialog);
+        dialogOption(box, dlg, "Voir dans le graphe", this::showGraph);
+        dialogOption(box, dlg, "Dupliquer la note", () -> {
+            saveEditor(false);
+            Note copy = n.copy();
+            copy.id = Core.newId();
+            copy.title = n.title.trim().isEmpty() ? "" : n.title.trim() + " (copie)";
+            copy.dailyDate = "";
+            long now = System.currentTimeMillis();
+            copy.createdAt = now; copy.modifiedAt = now; copy.trashedAt = 0;
+            data.notes.add(copy); saveData();
+            openEditor(copy.id, false);
+        });
         dialogOption(box, dlg, "Partager la note", () -> shareNote(n));
         dialogOption(box, dlg, "Libellés", () -> labelPicker(n));
         dialogOption(box, dlg, n.archived ? "Désarchiver" : "Archiver", () -> {
@@ -1373,6 +1641,9 @@ public class MainActivity extends Activity {
 
     void handleShareIn(Intent intent) {
         String textIn = intent.getStringExtra(Intent.EXTRA_TEXT);
+        String subj0 = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        if ((textIn == null || textIn.trim().isEmpty())
+                && (subj0 == null || subj0.trim().isEmpty())) { showHome(true); return; }
         String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
         Note n = new Note();
         long now = System.currentTimeMillis();
@@ -1437,8 +1708,8 @@ public class MainActivity extends Activity {
         screen = "labels";
         LinearLayout page = column(16);
         LinearLayout head = row();
-        TextView back = iconBtn("←", "Retour");
-        back.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+        View back = iconBtnDrawn("back", "Retour", false);
+        back.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
         back.setOnClickListener(v -> showHome(true));
         head.addView(back);
         TextView title = text("  Libellés", 24, ink, true);
@@ -1506,8 +1777,8 @@ public class MainActivity extends Activity {
         screen = "settings";
         LinearLayout page = column(16);
         LinearLayout head = row();
-        TextView back = iconBtn("←", "Retour");
-        back.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+        View back = iconBtnDrawn("back", "Retour", false);
+        back.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
         back.setOnClickListener(v -> showHome(true));
         head.addView(back);
         head.addView(text("  Réglages", 24, ink, true));
@@ -1588,7 +1859,8 @@ public class MainActivity extends Activity {
         int active = 0;
         for (Note n : data.notes) if (n.trashedAt == 0) active++;
         TextView about = text("Nota " + VERSION + " · " + active + " note(s), "
-                + data.labels.size() + " libellé(s)\nNotes stockées uniquement sur cet appareil. "
+                + data.labels.size() + " libellé(s), " + Core.tagCounts(data).size()
+                + " tag(s), " + Core.graphEdges(data).size() + " lien(s)\nNotes stockées uniquement sur cet appareil. "
                 + "Aucun compte, aucune publicité. Internet uniquement pour la mise à jour.", 13.5f, muted, false);
         about.setLineSpacing(0, 1.25f);
         list.addView(about);
@@ -1658,8 +1930,10 @@ public class MainActivity extends Activity {
                 }
                 showMessage("Export terminé.");
             } else if (request == REQ_IMPORT) {
-                String content = new String(readAll(getContentResolver().openInputStream(uri)),
-                        StandardCharsets.UTF_8);
+                byte[] raw = readAll(getContentResolver().openInputStream(uri));
+                if (raw.length > 50 * 1024 * 1024)
+                    throw new IllegalArgumentException("fichier trop gros (50 Mo maximum)");
+                String content = new String(raw, StandardCharsets.UTF_8);
                 // tout-ou-rien : on parse et on valide avant de toucher aux données
                 Data imported = content.trim().startsWith("{")
                         ? Core.fromJson(content)
@@ -1870,4 +2144,603 @@ public class MainActivity extends Activity {
             showMessage("Installateur Android introuvable : " + e.getMessage());
         }
     }
+
+    // ------------------------------------------- liens, tags, journal, graphe
+
+    void openEditorKeepCursor(String id) {
+        int sel = bodyEdit == null ? 0 : Math.max(0, bodyEdit.getSelectionStart());
+        int scrollY = editorScroll == null ? 0 : editorScroll.getScrollY();
+        saveEditor(false);
+        openEditor(id, editingIsNew);
+        if (bodyEdit != null) {
+            int pos = Math.min(sel, bodyEdit.getText().length());
+            bodyEdit.setSelection(pos);
+            bodyEdit.requestFocus();
+        }
+        if (editorScroll != null) editorScroll.post(() -> editorScroll.scrollTo(0, scrollY));
+    }
+
+    String statsText(String body) {
+        int words = Core.wordCount(body);
+        int chars = body == null ? 0 : body.length();
+        int min = Core.readingMinutes(body);
+        return words + " mot" + (words > 1 ? "s" : "") + " · " + chars + " car."
+                + (min > 0 ? " · ~" + min + " min" : "");
+    }
+
+    CharSequence highlightExcerpt(String excerpt, String query) {
+        SpannableString ss = new SpannableString(excerpt);
+        String hay = Core.normalize(excerpt);
+        for (String raw : Core.splitQuery(query.trim())) {
+            String tok = Core.normalize(raw);
+            if (tok.isEmpty() || tok.contains(":") || tok.startsWith("#")) continue;
+            int at = hay.indexOf(tok);
+            if (at >= 0 && at + tok.length() <= ss.length()) {
+                ss.setSpan(new BackgroundColorSpan(dark ? 0xFF4A3F7A : 0xFFFFE9A8),
+                        at, at + tok.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ss.setSpan(new StyleSpan(Typeface.BOLD), at, at + tok.length(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        return ss;
+    }
+
+    void insertAtCursor(String before, String after) {
+        if (bodyEdit == null) return;
+        Editable ed = bodyEdit.getText();
+        int a = Math.max(0, bodyEdit.getSelectionStart());
+        int b = Math.max(a, bodyEdit.getSelectionEnd());
+        String selected = ed.subSequence(a, b).toString();
+        applyingSpan = true;
+        ed.replace(a, b, before + selected + after);
+        applyingSpan = false;
+        bodyEdit.requestFocus();
+        bodyEdit.setSelection(a + before.length() + selected.length());
+        scheduleAutosave();
+        handler.post(this::updateLinkSuggestions);
+    }
+
+    final class NoteLinkSpan extends ClickableSpan {
+        final String target;
+        NoteLinkSpan(String target) { this.target = target; }
+        @Override public void onClick(View widget) { openLinkTarget(target); }
+        @Override public void updateDrawState(android.text.TextPaint ds) {
+            ds.setColor(accent); ds.setUnderlineText(true);
+        }
+    }
+    final class NoteTagSpan extends ClickableSpan {
+        final String tag;
+        NoteTagSpan(String tag) { this.tag = tag; }
+        @Override public void onClick(View widget) {
+            saveEditor(false);
+            filterView = Core.View.HOME; filterLabelId = null; filterTag = tag;
+            editingId = null; showHome(false);
+        }
+        @Override public void updateDrawState(android.text.TextPaint ds) {
+            ds.setColor(accent); ds.setUnderlineText(false);
+        }
+    }
+
+    /** Colore liens [[...]] et #tags dans l'éditeur et les rend cliquables. */
+    void refreshDynamicSpans() {
+        if (bodyEdit == null || !"editor".equals(screen)) return;
+        Editable ed = bodyEdit.getText();
+        applyingSpan = true;
+        for (NoteLinkSpan sp : ed.getSpans(0, ed.length(), NoteLinkSpan.class)) ed.removeSpan(sp);
+        for (NoteTagSpan sp : ed.getSpans(0, ed.length(), NoteTagSpan.class)) ed.removeSpan(sp);
+        String body = ed.toString();
+        for (Core.Link l : Core.extractLinks(body))
+            ed.setSpan(new NoteLinkSpan(l.target), l.start, l.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        // tags cherchés sur le corps d'origine, hors liens
+        java.util.List<int[]> linkRanges = new ArrayList<>();
+        for (Core.Link l : Core.extractLinks(body)) linkRanges.add(new int[]{l.start, l.end});
+        java.util.regex.Matcher tm = Core.TAG_PATTERN.matcher(body);
+        while (tm.find()) {
+            boolean inLink = false;
+            for (int[] r : linkRanges) if (tm.start() >= r[0] && tm.start() < r[1]) inLink = true;
+            if (!inLink)
+                ed.setSpan(new NoteTagSpan(tm.group(1)), tm.start(), tm.end(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        applyingSpan = false;
+    }
+
+    void openLinkTarget(String target) {
+        saveEditor(false);
+        Note dest = Core.resolveLink(data, target, editingId);
+        if (dest != null) {
+            if (dest.archived) { dest.archived = false; saveData(); }
+            openEditor(dest.id, false);
+            return;
+        }
+        messageDialog("Note introuvable",
+                "Aucune note ne s'appelle « " + target + " ». La créer maintenant ?",
+                "Créer la note", "Annuler", () -> {
+                    Note n = new Note();
+                    long now = System.currentTimeMillis();
+                    n.title = target; n.createdAt = now; n.modifiedAt = now;
+                    data.notes.add(n); saveData();
+                    openEditor(n.id, false);
+                });
+    }
+
+    /** Suggestions pendant la frappe de [[… : notes existantes + création. */
+    void updateLinkSuggestions() {
+        if (suggestBar == null || bodyEdit == null || !"editor".equals(screen)) return;
+        suggestBar.removeAllViews();
+        Editable ed = bodyEdit.getText();
+        int cursor = bodyEdit.getSelectionStart();
+        if (cursor < 2) { suggestBar.setVisibility(View.GONE); return; }
+        String before = ed.subSequence(0, cursor).toString();
+        int open = before.lastIndexOf("[[");
+        if (open < 0 || before.indexOf("]]", open) >= 0
+                || before.substring(open).contains("\n")) {
+            suggestBar.setVisibility(View.GONE); return;
+        }
+        String partial = before.substring(open + 2);
+        if (partial.contains("|") || partial.contains("#")) {
+            suggestBar.setVisibility(View.GONE); return;
+        }
+        String want = Core.normalize(partial.trim());
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = row();
+        int shown = 0;
+        List<Note> candidates = new ArrayList<>();
+        for (Note n : data.notes)
+            if (n.trashedAt == 0 && !n.id.equals(editingId) && !n.title.trim().isEmpty()
+                    && Core.normalize(n.title).contains(want)) candidates.add(n);
+        Core.sortNotes(candidates, Sort.MODIFIED, false);
+        for (Note n : candidates) {
+            if (shown++ >= 8) break;
+            final String title = n.title.trim();
+            TextView c = chip(title, false);
+            c.setOnClickListener(v -> completeLink(open, cursor, title));
+            chips.addView(c);
+        }
+        if (!partial.trim().isEmpty()
+                && Core.resolveLink(data, partial.trim(), editingId) == null) {
+            TextView create = chip("+ Créer « " + partial.trim() + " »", true);
+            create.setOnClickListener(v -> completeLink(open, cursor, partial.trim()));
+            chips.addView(create);
+        }
+        if (chips.getChildCount() == 0) { suggestBar.setVisibility(View.GONE); return; }
+        hsv.addView(chips);
+        suggestBar.addView(hsv);
+        suggestBar.setVisibility(View.VISIBLE);
+    }
+
+    void completeLink(int open, int cursor, String title) {
+        Editable ed = bodyEdit.getText();
+        String after = ed.subSequence(cursor, Math.min(ed.length(), cursor + 2)).toString();
+        applyingSpan = true;
+        ed.replace(open, cursor, "[[" + title + (after.equals("]]") ? "" : "]]"));
+        applyingSpan = false;
+        int pos = open + title.length() + 4;
+        bodyEdit.setSelection(Math.min(pos, ed.length()));
+        suggestBar.setVisibility(View.GONE);
+        scheduleAutosave();
+        handler.post(this::refreshDynamicSpans);
+    }
+
+    /** Sous le corps : tags, liens sortants, rétroliens. */
+    void refreshEditorInfo(Note n) {
+        if (infoBox == null) return;
+        infoBox.removeAllViews();
+        java.util.List<String> tags = Core.extractTags(n.body);
+        java.util.List<Core.Link> links = Core.extractLinks(n.body);
+        java.util.List<Note> backs = Core.backlinks(data, n);
+        if (tags.isEmpty() && links.isEmpty() && backs.isEmpty()) return;
+        infoBox.addView(spacer(18));
+        View line = new View(this);
+        line.setBackgroundColor(border);
+        line.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+        infoBox.addView(line);
+        if (!tags.isEmpty()) {
+            infoBox.addView(spacer(12));
+            infoBox.addView(text("Tags", 13, muted, true));
+            infoBox.addView(spacer(7));
+            HorizontalScrollView hsv = new HorizontalScrollView(this);
+            hsv.setHorizontalScrollBarEnabled(false);
+            LinearLayout chips = row();
+            for (String tag : tags) {
+                TextView c = chip("#" + tag, false);
+                c.setOnClickListener(v -> {
+                    saveEditor(false);
+                    filterView = Core.View.HOME; filterLabelId = null; filterTag = tag;
+                    editingId = null; showHome(false);
+                });
+                chips.addView(c);
+            }
+            hsv.addView(chips);
+            infoBox.addView(hsv);
+        }
+        if (!links.isEmpty()) {
+            infoBox.addView(spacer(14));
+            infoBox.addView(text("Liens vers", 13, muted, true));
+            java.util.Set<String> seen = new HashSet<>();
+            for (Core.Link l : links) {
+                if (!seen.add(Core.normalize(l.target))) continue;
+                Note dest = Core.resolveLink(data, l.target, n.id);
+                infoBox.addView(infoRow(l.display(),
+                        dest == null ? "note à créer" : "ouvrir",
+                        () -> openLinkTarget(l.target)));
+            }
+        }
+        if (!backs.isEmpty()) {
+            infoBox.addView(spacer(14));
+            infoBox.addView(text("Notes qui mentionnent celle-ci (" + backs.size() + ")", 13, muted, true));
+            for (Note b : backs) {
+                String title = b.title.trim().isEmpty() ? Core.firstLine(b.body) : b.title.trim();
+                infoBox.addView(infoRow(title.isEmpty() ? "Note sans titre" : title, "ouvrir",
+                        () -> { saveEditor(false); openEditor(b.id, false); }));
+            }
+        }
+        infoBox.addView(spacer(20));
+    }
+
+    View infoRow(String title, String action, Runnable onTap) {
+        LinearLayout r = row();
+        r.setPadding(dp(14), dp(12), dp(14), dp(12));
+        r.setBackground(rounded(surface, 16, border, 1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(7);
+        r.setLayoutParams(lp);
+        TextView t = text(title, 15, ink, false);
+        t.setMaxLines(1);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        r.addView(t);
+        r.addView(text(action + " ›", 13.5f, accent, true));
+        r.setOnClickListener(v -> onTap.run());
+        r.setContentDescription(title + ", " + action);
+        return r;
+    }
+
+    void outlineDialog() {
+        if (editingId == null) return;
+        saveEditor(false);
+        Note n = data.byId(editingId);
+        if (n == null) return;
+        java.util.List<Object[]> heads = Core.outline(n);
+        Dialog dlg = makeDialog("Sommaire");
+        LinearLayout box = dialogBox(dlg);
+        box.addView(text(statsText(n.body), 13.5f, muted, false));
+        box.addView(spacer(8));
+        if (heads.isEmpty()) {
+            box.addView(text("Aucun titre de section. Sélectionne une ligne puis touche « Titre » dans la barre d'outils.",
+                    15, muted, false));
+        }
+        for (Object[] h : heads) {
+            final int pos = (Integer) h[1];
+            dialogOption(box, dlg, (String) h[0], () -> {
+                if (bodyEdit == null) return;
+                bodyEdit.requestFocus();
+                bodyEdit.setSelection(Math.min(pos, bodyEdit.getText().length()));
+                if (bodyEdit.getLayout() != null && editorScroll != null) {
+                    int line = bodyEdit.getLayout().getLineForOffset(
+                            Math.min(pos, bodyEdit.getText().length()));
+                    int y = bodyEdit.getLayout().getLineTop(line);
+                    editorScroll.post(() -> editorScroll.smoothScrollTo(0, Math.max(0, y - dp(20))));
+                }
+            });
+        }
+        dlg.show();
+    }
+
+    String todayKey() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date());
+    }
+    String todayLabel() {
+        return new SimpleDateFormat("d MMMM yyyy", Locale.FRENCH).format(new Date());
+    }
+
+    void openDailyNote() {
+        if ("editor".equals(screen)) saveEditor(false);
+        boolean[] created = new boolean[1];
+        Note n = Core.dailyNote(data, todayKey(),
+                "Journal — " + todayLabel(),
+                "Aujourd'hui\n\nÀ faire\n☐ \n\nNotes\n\n#journal",
+                System.currentTimeMillis(), created);
+        if (created[0]) saveData();
+        if (n.archived) { n.archived = false; saveData(); }
+        selection.clear();
+        openEditor(n.id, false);
+    }
+
+    void templatesDialog() {
+        Dialog dlg = makeDialog("Nouvelle note depuis un modèle");
+        LinearLayout box = dialogBox(dlg);
+        for (Core.Template t : Core.templates()) {
+            dialogOption(box, dlg, t.name, () -> {
+                if ("editor".equals(screen)) saveEditor(false);
+                Note n = new Note();
+                long now = System.currentTimeMillis();
+                n.title = Core.renderTemplate(t.title, todayLabel());
+                n.body = Core.renderTemplate(t.body, todayLabel());
+                n.createdAt = now; n.modifiedAt = now;
+                if (filterLabelId != null) n.labelIds.add(filterLabelId);
+                data.notes.add(n); saveData();
+                selection.clear();
+                openEditor(n.id, false);
+            });
+        }
+        dlg.show();
+    }
+
+    void commandPalette() {
+        Dialog dlg = makeDialog("Palette d'actions");
+        LinearLayout box = dialogBox(dlg);
+        EditText input = new EditText(this);
+        input.setHint("Tape une action…");
+        input.setTextColor(ink); input.setHintTextColor(muted);
+        input.setSingleLine(true);
+        input.setBackground(rounded(surface2, 14, border, 1));
+        input.setPadding(dp(14), dp(12), dp(14), dp(12));
+        box.addView(input);
+        box.addView(spacer(8));
+        LinearLayout actions = column(0);
+        box.addView(actions);
+        java.util.List<Object[]> all = new ArrayList<>();
+        all.add(new Object[]{"Nouvelle note", (Runnable) this::newNote});
+        all.add(new Object[]{"Note du jour", (Runnable) this::openDailyNote});
+        all.add(new Object[]{"Nouvelle note depuis un modèle", (Runnable) this::templatesDialog});
+        all.add(new Object[]{"Graphe des notes", (Runnable) this::showGraph});
+        all.add(new Object[]{"Tags", (Runnable) this::showTags});
+        all.add(new Object[]{"Libellés", (Runnable) this::showLabels});
+        all.add(new Object[]{"Archive", (Runnable) () -> {
+            filterView = Core.View.ARCHIVE; filterLabelId = null; filterTag = null; showHome(false); }});
+        all.add(new Object[]{"Corbeille", (Runnable) () -> {
+            filterView = Core.View.TRASH; filterLabelId = null; filterTag = null; showHome(false); }});
+        all.add(new Object[]{"Recherche avancée : aide", (Runnable) this::searchHelpDialog});
+        all.add(new Object[]{"Réglages", (Runnable) this::showSettings});
+        Runnable fill = () -> {
+            actions.removeAllViews();
+            String want = Core.normalize(input.getText().toString().trim());
+            for (Object[] a : all) {
+                if (!want.isEmpty() && !Core.normalize((String) a[0]).contains(want)) continue;
+                dialogOption(actions, dlg, (String) a[0], (Runnable) a[1]);
+            }
+            if (actions.getChildCount() == 0)
+                actions.addView(text("Aucune action ne correspond.", 15, muted, false));
+        };
+        fill.run();
+        input.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) { fill.run(); }
+        });
+        dlg.show();
+        input.requestFocus();
+    }
+
+    void searchHelpDialog() {
+        messageDialog("Recherche avancée",
+                "Combine les mots et les opérateurs dans le champ de recherche :\n\n"
+                + "• tag:projet ou #projet — notes avec ce tag\n"
+                + "• libellé:courses — notes avec ce libellé\n"
+                + "• titre:réunion — mot dans le titre\n"
+                + "• épinglée — notes épinglées\n"
+                + "• liste — notes avec liste à cocher\n"
+                + "• journal — notes du jour\n"
+                + "• \"phrase exacte\" — entre guillemets\n\n"
+                + "Exemple : tag:projet épinglée budget",
+                "Compris", null, null);
+    }
+
+    void showTags() {
+        screen = "tags";
+        LinearLayout page = column(16);
+        LinearLayout head = row();
+        View back = iconBtnDrawn("back", "Retour", false);
+        back.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
+        back.setOnClickListener(v -> showHome(true));
+        head.addView(back);
+        head.addView(text("  Tags", 24, ink, true));
+        page.addView(head);
+        page.addView(spacer(8));
+        page.addView(text("Écris #mot dans une note pour la taguer. Touche un tag pour filtrer.",
+                14, muted, false));
+        page.addView(spacer(14));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = column(0);
+        java.util.List<String[]> tags = Core.tagCounts(data);
+        if (tags.isEmpty())
+            list.addView(text("Aucun tag pour l'instant.", 15, muted, false));
+        for (String[] t : tags) {
+            final String tag = t[0];
+            LinearLayout card = row();
+            card.setPadding(dp(16), dp(15), dp(16), dp(15));
+            card.setBackground(rounded(surface, 18, border, 1));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(10);
+            card.setLayoutParams(lp);
+            TextView name = text("#" + tag, 16.5f, accent, true);
+            name.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            card.addView(name);
+            int count = Integer.parseInt(t[1]);
+            card.addView(text(count + (count > 1 ? " notes" : " note"), 13.5f, muted, false));
+            card.setOnClickListener(v -> {
+                filterView = Core.View.HOME; filterLabelId = null; filterTag = tag;
+                showHome(false);
+            });
+            list.addView(card);
+        }
+        scroll.addView(list);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        page.addView(scroll);
+        setScreen(page, true);
+    }
+
+    // ------------------------------------------------------------- graphe
+
+    void showGraph() {
+        if ("editor".equals(screen)) saveEditor(false);
+        screen = "graph";
+        LinearLayout page = column(16);
+        LinearLayout head = row();
+        View back = iconBtnDrawn("back", "Retour", false);
+        back.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(46)));
+        back.setOnClickListener(v -> showHome(true));
+        head.addView(back);
+        head.addView(text("  Graphe", 24, ink, true));
+        page.addView(head);
+        page.addView(spacer(6));
+        int total = 0;
+        for (Note n : data.notes) if (n.trashedAt == 0 && !n.isEmpty()) total++;
+        java.util.List<Note> nodes = Core.graphNotes(data, 300);
+        String info = nodes.size() + " note(s) · " + Core.graphEdges(data).size()
+                + " lien(s). Touche un point pour ouvrir la note, pince pour zoomer.";
+        if (total > nodes.size())
+            info += "\nLimite d'affichage : les 300 notes les plus liées sur " + total + ".";
+        if (Core.graphEdges(data).isEmpty())
+            info += "\nAucun lien pour l'instant : tape [[ dans une note pour la relier à une autre.";
+        TextView infoView = text(info, 13.5f, muted, false);
+        infoView.setLineSpacing(0, 1.25f);
+        page.addView(infoView);
+        page.addView(spacer(10));
+        GraphView graph = new GraphView(nodes);
+        graph.setBackground(rounded(surface, 22, border, 1));
+        graph.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        graph.setContentDescription("Graphe des notes liées");
+        page.addView(graph);
+        setScreen(page, true);
+    }
+
+    final class GraphView extends View {
+        final java.util.List<Note> nodes;
+        final java.util.List<int[]> edges = new ArrayList<>();
+        float[][] pos;
+        float scale = 1f, offsetX = 0f, offsetY = 0f;
+        float lastX, lastY, lastDist;
+        boolean moved;
+        GraphView(java.util.List<Note> nodes) {
+            super(MainActivity.this);
+            this.nodes = nodes;
+            Map<String, Integer> index = new java.util.HashMap<>();
+            for (int i = 0; i < nodes.size(); i++) index.put(nodes.get(i).id, i);
+            for (String[] e : Core.graphEdges(data)) {
+                Integer a = index.get(e[0]), b = index.get(e[1]);
+                if (a != null && b != null) edges.add(new int[]{a, b});
+            }
+            layoutNodes();
+        }
+        void layoutNodes() {
+            int n = nodes.size();
+            pos = new float[n][2];
+            if (n == 0) return;
+            for (int i = 0; i < n; i++) {
+                double ang = 2 * Math.PI * i / n;
+                double r = n == 1 ? 0 : 0.36;
+                pos[i][0] = (float) (0.5 + r * Math.cos(ang));
+                pos[i][1] = (float) (0.5 + r * Math.sin(ang));
+            }
+            // relaxation simple : répulsion + ressorts sur les liens
+            int iterations = n > 150 ? 45 : 110;
+            for (int it = 0; it < iterations; it++) {
+                float[][] force = new float[n][2];
+                for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
+                    float dx = pos[i][0] - pos[j][0], dy = pos[i][1] - pos[j][1];
+                    float d2 = dx * dx + dy * dy + 0.0004f;
+                    float f = 0.0016f / d2;
+                    float d = (float) Math.sqrt(d2);
+                    force[i][0] += dx / d * f; force[i][1] += dy / d * f;
+                    force[j][0] -= dx / d * f; force[j][1] -= dy / d * f;
+                }
+                for (int[] e : edges) {
+                    float dx = pos[e[1]][0] - pos[e[0]][0], dy = pos[e[1]][1] - pos[e[0]][1];
+                    float d = (float) Math.sqrt(dx * dx + dy * dy) + 0.0001f;
+                    float f = (d - 0.16f) * 0.045f;
+                    force[e[0]][0] += dx / d * f; force[e[0]][1] += dy / d * f;
+                    force[e[1]][0] -= dx / d * f; force[e[1]][1] -= dy / d * f;
+                }
+                for (int i = 0; i < n; i++) {
+                    force[i][0] += (0.5f - pos[i][0]) * 0.012f;
+                    force[i][1] += (0.5f - pos[i][1]) * 0.012f;
+                    pos[i][0] = clampF(pos[i][0] + clampF(force[i][0], -0.02f, 0.02f), 0.05f, 0.95f);
+                    pos[i][1] = clampF(pos[i][1] + clampF(force[i][1], -0.02f, 0.02f), 0.05f, 0.95f);
+                }
+            }
+        }
+        float clampF(float v, float a, float b) { return Math.max(a, Math.min(b, v)); }
+        float px(float x) { return (x * getWidth()) * scale + offsetX; }
+        float py(float y) { return (y * getHeight()) * scale + offsetY; }
+        @Override protected void onDraw(Canvas cv) {
+            super.onDraw(cv);
+            Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
+            edge.setColor(border); edge.setStrokeWidth(dp(1.4f));
+            for (int[] e : edges)
+                cv.drawLine(px(pos[e[0]][0]), py(pos[e[0]][1]),
+                        px(pos[e[1]][0]), py(pos[e[1]][1]), edge);
+            Paint node = new Paint(Paint.ANTI_ALIAS_FLAG);
+            Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+            label.setColor(muted); label.setTextSize(dp(10.5f));
+            label.setTextAlign(Paint.Align.CENTER);
+            boolean showLabels = nodes.size() <= 90 || scale > 1.7f;
+            for (int i = 0; i < nodes.size(); i++) {
+                Note n = nodes.get(i);
+                int degree = 0;
+                for (int[] e : edges) if (e[0] == i || e[1] == i) degree++;
+                float r = dp(5 + Math.min(7, degree * 1.4f));
+                node.setColor(n.color > 0 ? accent : (dark ? 0xFF8E97B8 : 0xFF7A8099));
+                if (degree > 0) node.setColor(accent);
+                cv.drawCircle(px(pos[i][0]), py(pos[i][1]), r, node);
+                if (showLabels) {
+                    String t = n.title.trim().isEmpty() ? Core.firstLine(n.body) : n.title.trim();
+                    if (t.length() > 22) t = t.substring(0, 22) + "…";
+                    if (!t.isEmpty()) cv.drawText(t, px(pos[i][0]), py(pos[i][1]) - r - dp(4), label);
+                }
+            }
+            if (nodes.isEmpty()) {
+                label.setTextSize(dp(15));
+                cv.drawText("Aucune note à afficher.", getWidth() / 2f, getHeight() / 2f, label);
+            }
+        }
+        @Override public boolean onTouchEvent(MotionEvent ev) {
+            if (ev.getPointerCount() == 2) {
+                float dx = ev.getX(0) - ev.getX(1), dy = ev.getY(0) - ev.getY(1);
+                float dist = (float) Math.sqrt(dx * dx + dy * dy);
+                if (ev.getActionMasked() == MotionEvent.ACTION_MOVE && lastDist > 0) {
+                    scale = clampF(scale * dist / lastDist, 0.55f, 4.5f);
+                    invalidate();
+                }
+                lastDist = dist; moved = true;
+                return true;
+            }
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    lastX = ev.getX(); lastY = ev.getY(); moved = false; lastDist = 0;
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = ev.getX() - lastX, dy = ev.getY() - lastY;
+                    if (Math.abs(dx) + Math.abs(dy) > dp(4)) moved = true;
+                    if (moved) { offsetX += dx; offsetY += dy; invalidate(); }
+                    lastX = ev.getX(); lastY = ev.getY();
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    if (!moved) {
+                        int best = -1; float bestD = dp(30);
+                        for (int i = 0; i < nodes.size(); i++) {
+                            float dx = ev.getX() - px(pos[i][0]), dy = ev.getY() - py(pos[i][1]);
+                            float d = (float) Math.sqrt(dx * dx + dy * dy);
+                            if (d < bestD) { bestD = d; best = i; }
+                        }
+                        if (best >= 0) {
+                            Note n = nodes.get(best);
+                            if (n.archived) { n.archived = false; saveData(); }
+                            openEditor(n.id, false);
+                        }
+                    }
+                    return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+    }
+
 }
