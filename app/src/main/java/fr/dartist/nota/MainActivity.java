@@ -40,6 +40,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -74,7 +75,7 @@ import fr.dartist.nota.Core.Span;
 
 /** Nota — notes locales, sans compte ni publicité. Interface en français. */
 public class MainActivity extends Activity {
-    static final String VERSION = "0.2.0";
+    static final String VERSION = "0.2.1";
     static final int VERSION_CODE = 3;
     static final int REQ_EXPORT_JSON = 11, REQ_EXPORT_MD = 12, REQ_IMPORT = 13;
     static final int RENDER_STEP = 200;
@@ -144,6 +145,28 @@ public class MainActivity extends Activity {
         if (purged > 0) saveData();
         computePalette();
         root = new FrameLayout(this);
+        root.setBackgroundColor(bg);
+        // Bord à bord (targetSdk 35) : sans ces marges, la barre du haut de
+        // l'appli se superpose à l'heure et aux icônes système, et la barre
+        // du bas à la barre de gestes / au clavier.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top, bottom, left, right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars()
+                                | WindowInsets.Type.displayCutout());
+                android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                top = bars.top; left = bars.left; right = bars.right;
+                bottom = Math.max(bars.bottom, ime.bottom);
+            } else {
+                top = insets.getSystemWindowInsetTop();
+                bottom = insets.getSystemWindowInsetBottom();
+                left = insets.getSystemWindowInsetLeft();
+                right = insets.getSystemWindowInsetRight();
+            }
+            v.setPadding(left, top, right, bottom);
+            return insets;
+        });
         setContentView(root);
         Intent intent = getIntent();
         if (saved == null && Intent.ACTION_SEND.equals(intent.getAction())
