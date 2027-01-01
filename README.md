@@ -27,8 +27,27 @@ directe depuis GitHub (voir plus bas) : aucune note n'est envoyée.
   immédiate si une version plus récente est publiée, téléchargement
   avec progression, empreinte SHA-256 vérifiée avant installation.
 
-Vagues suivantes (non incluses) : rappels, widget, images, dictée,
-verrouillage, synchro par dossier et version PC.
+## 0.2.0 — liens, tags et graphe (inspiration Obsidian)
+
+Audit complet dans `AUDIT.md` (bugs prouvés corrigés : sauvegarde avec
+filet `.bak`, autosave sans écriture inutile, icônes dessinées maison,
+zones tactiles et contrastes). Ajouts, en réimplémentation originale :
+
+- Liens `[[Titre]]` cliquables, suggestions en tapant `[[`, création
+  proposée si la note n'existe pas, renommage qui met les liens à jour,
+  rétroliens (« Notes qui mentionnent celle-ci »).
+- Tags `#mot` : chips cliquables, écran Tags avec compteurs, filtres.
+- Graphe des notes liées (tap ouvre, pincer zoome, 300 notes max
+  affichées avec limite annoncée).
+- Note du jour, modèles (Réunion, Projet, Journal, Idée), sommaire,
+  compteur mots/caractères et temps de lecture.
+- Recherche avancée (`tag:`, `libellé:`, `titre:`, `épinglée`,
+  `liste`, `journal`, phrases entre guillemets) avec extraits surlignés,
+  palette d'actions filtrable, duplication de note.
+
+Données et exports 0.1.1 compatibles sans perte. Vagues suivantes
+(non incluses) : rappels, widget, images, dictée, verrouillage,
+synchro par dossier et version PC.
 
 ## Technique
 
@@ -39,7 +58,7 @@ targetSdk 35, package `fr.dartist.nota`.
 ```bash
 export JAVA_HOME=/chemin/jdk17
 export ANDROID_HOME=/chemin/android-sdk
-./build.sh   # produit build/Nota-0_1_1.apk
+./build.sh   # produit build/Nota-0_2_0.apk
 ```
 
 La clé de signature stable vit hors du dépôt
