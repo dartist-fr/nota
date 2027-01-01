@@ -97,7 +97,9 @@ public class NotaTests {
         check("aller-retour JSON : état/couleur/libellé",
                 r2.pinned && r2.color == 3 && r2.labelIds.contains(courses.id)
                 && back.labels.size() == 1 && back.labels.get(0).name.equals("Courses"));
-        check("aller-retour JSON : ré-export identique", Core.toJson(back).equals(json));
+        check("aller-retour JSON : ré-export stable (libellé fantôme retiré)",
+                Core.toJson(Core.fromJson(Core.toJson(back))).equals(Core.toJson(back))
+                && back.byId(b.id).labelIds.isEmpty());
 
         // import invalide rejeté sans perte
         String[] bad = {
@@ -159,6 +161,90 @@ public class NotaTests {
         check("1000 notes : rapide (" + ms + " ms)", ms < 2000);
         String bigJson = Core.toJson(big);
         check("1000 notes : JSON aller-retour", Core.fromJson(bigJson).notes.size() == 1000);
+
+
+        // ---- liens [[...]], rétroliens, renommage
+        Data ld = new Data();
+        Note projet = note("Projet Alpha", "Objectif #projet\nVoir [[Réunion]] et [[Idée|mon idée]].", now);
+        Note reunion = note("Réunion", "Compte rendu, suite dans [[Projet Alpha]].", now - 1000);
+        Note idee = note("Idée", "Penser à [[Projet Alpha#Objectif]] et [[Note absente]].", now - 2000);
+        Note autre = note("Autre", "Rien à voir #journal", now - 3000);
+        ld.notes.add(projet); ld.notes.add(reunion); ld.notes.add(idee); ld.notes.add(autre);
+        check("liens extraits (alias + titre de section)",
+                Core.extractLinks(projet.body).size() == 2
+                && Core.extractLinks(idee.body).get(0).heading.equals("Objectif")
+                && Core.extractLinks(projet.body).get(1).alias.equals("mon idée"));
+        check("lien résolu accent/casse ignorés",
+                Core.resolveLink(ld, "reunion", projet.id) == reunion);
+        check("lien absent non résolu", Core.resolveLink(ld, "Note absente", idee.id) == null);
+        check("rétroliens", Core.backlinks(ld, projet).size() == 2
+                && Core.backlinks(ld, autre).isEmpty());
+        check("graphe : arêtes résolues sans doublon", Core.graphEdges(ld).size() == 4);
+        check("graphe : notes triées par liens", Core.graphNotes(ld, 300).get(0) == projet);
+        int touched = Core.renameLinks(ld, "Projet Alpha", "Projet Bêta", projet.id);
+        check("renommage : liens mis à jour (alias/titre conservés)",
+                touched == 2 && reunion.body.contains("[[Projet Bêta]]")
+                && idee.body.contains("[[Projet Bêta#Objectif]]"));
+        projet.title = "Projet Bêta";
+        check("renommage : rétroliens toujours là", Core.backlinks(ld, projet).size() == 2);
+        // spans recalés après renommage plus long
+        Data sd = new Data();
+        Note cible = note("A", "", now);
+        Note source = note("S", "voir [[A]] puis gras", now);
+        source.spans.add(new Span(16, 20, "B"));
+        sd.notes.add(cible); sd.notes.add(source);
+        Core.renameLinks(sd, "A", "Titre beaucoup plus long", cible.id);
+        check("renommage : spans recalés",
+                source.body.substring(source.spans.get(0).start, source.spans.get(0).end).equals("gras"));
+
+        // ---- tags
+        check("tags extraits, lien #titre exclu",
+                Core.extractTags("a #projet et #idée-2027, lien [[Note#Section]], pas #123 ni a#b").size() == 2);
+        check("tags : compteurs", Core.tagCounts(ld).stream()
+                .anyMatch(t -> t[0].equals("projet") && t[1].equals("1")));
+        check("recherche tag:", Core.filter(ld, View.HOME, null, "tag:journal", Sort.MODIFIED).size() == 1);
+        check("recherche #tag", Core.filter(ld, View.HOME, null, "#projet", Sort.MODIFIED).size() == 1);
+        check("recherche épinglée + liste",
+                Core.filter(d, View.HOME, null, "épinglée liste", Sort.MODIFIED).size() == 1);
+        check("recherche titre:", Core.filter(ld, View.HOME, null, "titre:réunion", Sort.MODIFIED).size() == 1);
+        check("recherche libellé:", Core.filter(d, View.HOME, null, "libellé:courses", Sort.MODIFIED).size() == 1);
+        check("recherche phrase entre guillemets",
+                Core.filter(d, View.HOME, null, "\"café et du lait\"", Sort.MODIFIED).size() == 1);
+        check("extrait de recherche", Core.excerpt(a, "lait", 10).contains("lait"));
+
+        // ---- note du jour + modèles + sommaire + compteurs
+        Data dd = new Data();
+        boolean[] created = new boolean[1];
+        Note day1 = Core.dailyNote(dd, "2027-01-01", "Journal — 1 janvier 2027", "corps #journal", now, created);
+        Note day2 = Core.dailyNote(dd, "2027-01-01", "autre titre", "autre", now + 1000, created);
+        check("note du jour créée une seule fois", day1 == day2 && !created[0] && dd.notes.size() == 1);
+        check("recherche journal", Core.filter(dd, View.HOME, null, "journal", Sort.MODIFIED).size() == 1);
+        check("modèles intégrés", Core.templates().size() >= 3
+                && Core.renderTemplate(Core.templates().get(0).title, "1 janvier 2027").contains("1 janvier 2027"));
+        Note outlined = note("Doc", "Intro\nPremière partie\ntexte\nDeuxième partie", now);
+        outlined.spans.add(new Span(6, 21, "H"));
+        outlined.spans.add(new Span(28, 43, "H"));
+        check("sommaire", Core.outline(outlined).size() == 2
+                && Core.outline(outlined).get(0)[0].equals("Première partie"));
+        check("compteur mots + lecture", Core.wordCount("un deux  trois") == 3
+                && Core.readingMinutes("") == 0 && Core.readingMinutes("mot ".repeat(201)) == 2);
+
+        // ---- migration 0.1.1 : ancien export sans dailyDate, toujours importable
+        String oldJson = "{\"format\":\"nota\",\"version\":1,\"labels\":[],\"notes\":[{"
+                + "\"id\":\"ancien\",\"title\":\"Ancienne note\",\"body\":\"voir [[Réunion]] #projet\","
+                + "\"pinned\":true,\"createdAt\":1,\"modifiedAt\":2,\"color\":1,\"labelIds\":[\"fantome\"],\"spans\":[]}]}";
+        Data migrated = Core.fromJson(oldJson);
+        check("migration 0.1.1 : note conservée, libellé fantôme retiré",
+                migrated.notes.size() == 1 && migrated.notes.get(0).pinned
+                && migrated.notes.get(0).labelIds.isEmpty()
+                && migrated.notes.get(0).dailyDate.isEmpty());
+        Data roundTrip = Core.fromJson(Core.toJson(dd));
+        check("export/import : dailyDate conservée",
+                roundTrip.notes.get(0).dailyDate.equals("2027-01-01"));
+        String mdLinks = Core.noteToMarkdown(projet, ld);
+        check("markdown : liens et tags conservés tels quels",
+                mdLinks.contains("[[Réunion]]") && mdLinks.contains("#projet"));
+        check("1000 notes : graphe borné", Core.graphNotes(big, 300).size() == 300);
 
         // mise à jour directe : comparaison de versions
         String sha = UpdateLogic.sha256Hex("apk de test");
