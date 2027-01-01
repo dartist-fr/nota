@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- feuille de note -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M34,22 h26 l14,14 v50 a4,4 0 0,1 -4,4 h-36 a4,4 0 0,1 -4,-4 v-60 a4,4 0 0,1 4,-4 z"/>
+    <!-- coin plié cyan -->
+    <path android:fillColor="#22C3E6"
+        android:pathData="M60,22 v14 h14 z"/>
+    <!-- N violet -->
+    <path android:fillColor="#7C5CFF"
+        android:pathData="M42,76 v-28 h6 l12,17 v-17 h6 v28 h-6 l-12,-17 v17 z"/>
+</vector>
