@@ -22,7 +22,14 @@ public final class Core {
     public static final String CHECK_OFF = "☐ ";
     public static final String CHECK_ON = "☑ ";
     public static final String BULLET = "• ";
-    public static final int COLOR_COUNT = 8;
+    public static final int COLOR_COUNT = 16;
+    public static final int GRADIENT_COUNT = 7; // 0 = aucun + 6 dégradés
+    public static final int PATTERN_COUNT = 4;  // 0 aucun, 1 points, 2 grille, 3 lignes
+    public static final int FONT_COUNT = 5;     // 0 sans, 1 serif, 2 mono, 3 cursive, 4 condensée
+    /** Types de spans acceptés. B/I/H sont les types historiques (0.1/0.2). */
+    public static final java.util.Set<String> SPAN_TYPES = new HashSet<>(java.util.Arrays.asList(
+            "B", "I", "H", "H1", "H2", "H3", "U", "S", "CODE", "Q",
+            "HL", "FG", "SZ", "AL"));
 
     public static String newId() { return UUID.randomUUID().toString(); }
 
@@ -30,9 +37,12 @@ public final class Core {
 
     public static final class Span {
         public int start, end;
-        public String type; // B, I, H
+        public String type; // B, I, H, H1..H3, U, S, CODE, Q, HL, FG, SZ, AL
+        /** HL/FG : couleur ARGB ; SZ : taille en % (75, 100, 125, 150) ; AL : 0 gauche, 1 centre, 2 droite. */
+        public int value;
         public Span(int s, int e, String t) { start = s; end = e; type = t; }
-        public Span copy() { return new Span(start, end, type); }
+        public Span(int s, int e, String t, int v) { start = s; end = e; type = t; value = v; }
+        public Span copy() { return new Span(start, end, type, value); }
     }
 
     public static final class Note {
@@ -42,7 +52,12 @@ public final class Core {
         public List<Span> spans = new ArrayList<>();
         public boolean pinned, archived;
         public long createdAt, modifiedAt, trashedAt; // trashedAt=0 : pas en corbeille
-        public int color; // 0 = aucune
+        public int color; // 0 = aucune, sinon index dans la palette de fonds
+        public int bgGradient; // 0 = aucun
+        public int bgPattern;  // 0 aucun, 1 points, 2 grille, 3 lignes
+        public int bgCustom;   // couleur ARGB personnalisée, 0 = aucune (prioritaire)
+        public int font;       // 0 sans, 1 serif, 2 mono, 3 cursive, 4 condensée
+        public int lineSpacing = 118; // interligne en %
         public List<String> labelIds = new ArrayList<>();
         public String dailyDate = ""; // yyyy-MM-dd si note du jour, sinon vide
         transient String searchCache; transient int searchCacheKey;
@@ -53,14 +68,22 @@ public final class Core {
             for (Span s : spans) n.spans.add(s.copy());
             n.pinned = pinned; n.archived = archived;
             n.createdAt = createdAt; n.modifiedAt = modifiedAt; n.trashedAt = trashedAt;
-            n.color = color; n.labelIds = new ArrayList<>(labelIds); n.dailyDate = dailyDate;
+            n.color = color; n.bgGradient = bgGradient; n.bgPattern = bgPattern;
+            n.bgCustom = bgCustom; n.font = font; n.lineSpacing = lineSpacing;
+            n.labelIds = new ArrayList<>(labelIds); n.dailyDate = dailyDate;
             return n;
         }
         public boolean isEmpty() { return title.trim().isEmpty() && body.trim().isEmpty(); }
         public boolean hasChecklist() {
-            for (String line : body.split("\n", -1))
-                if (line.startsWith(CHECK_OFF) || line.startsWith(CHECK_ON)) return true;
+            for (String line : body.split("\n", -1)) {
+                ListLine ll = parseListLine(line);
+                if (ll != null && ll.kind == ListLine.CHECK) return true;
+            }
             return false;
+        }
+        /** Un fond personnalisé (couleur, dégradé, motif, couleur libre) compte comme contenu. */
+        public boolean hasCustomLook() {
+            return color != 0 || bgGradient != 0 || bgPattern != 0 || bgCustom != 0 || font != 0;
         }
     }
 
@@ -240,21 +263,213 @@ public final class Core {
     }
 
     public static String stripPrefix(String line) {
-        if (line.startsWith(CHECK_OFF) || line.startsWith(CHECK_ON) || line.startsWith(BULLET))
-            return line.substring(2);
-        return line;
+        ListLine ll = parseListLine(line);
+        return ll == null ? line : line.substring(ll.contentStart);
     }
 
-    /** Bascule la case d'une ligne (index de ligne). Renvoie true si basculée. */
+    // ------------------------------------------------------------ listes
+    // Une ligne de liste = indentation (2 espaces par niveau) + marqueur :
+    // « ☐ »/« ☑ » case, « • » puce, « 3. » numérotée. Le marqueur fait
+    // partie du texte (compatible avec les notes 0.1/0.2 et le Markdown).
+
+    public static final class ListLine {
+        public static final int CHECK = 1, BULLET_K = 2, NUMBER = 3;
+        public int indent;       // niveau (0, 1, 2…)
+        public int kind;
+        public boolean checked;  // cases uniquement
+        public int number;       // listes numérotées uniquement
+        public int markerStart;  // début du marqueur dans la ligne
+        public int contentStart; // début du contenu dans la ligne
+        public String marker() {
+            switch (kind) {
+                case CHECK: return checked ? CHECK_ON : CHECK_OFF;
+                case NUMBER: return number + ". ";
+                default: return BULLET;
+            }
+        }
+        public String indentText() {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < indent; i++) sb.append("  ");
+            return sb.toString();
+        }
+    }
+
+    /** Analyse une ligne ; null si ce n'est pas une ligne de liste. */
+    public static ListLine parseListLine(String line) {
+        if (line == null) return null;
+        int i = 0;
+        while (i < line.length() && line.charAt(i) == ' ') i++;
+        if (i % 2 != 0) return null; // indentation par paires d'espaces
+        String rest = line.substring(i);
+        ListLine ll = new ListLine();
+        ll.indent = i / 2;
+        ll.markerStart = i;
+        if (rest.startsWith(CHECK_OFF)) { ll.kind = ListLine.CHECK; ll.checked = false; ll.contentStart = i + 2; }
+        else if (rest.startsWith(CHECK_ON)) { ll.kind = ListLine.CHECK; ll.checked = true; ll.contentStart = i + 2; }
+        else if (rest.startsWith(BULLET)) { ll.kind = ListLine.BULLET_K; ll.contentStart = i + 2; }
+        else {
+            int j = 0;
+            while (j < rest.length() && Character.isDigit(rest.charAt(j))) j++;
+            if (j == 0 || j > 4 || j + 1 >= rest.length()
+                    || rest.charAt(j) != '.' || rest.charAt(j + 1) != ' ') return null;
+            ll.kind = ListLine.NUMBER;
+            ll.number = Integer.parseInt(rest.substring(0, j));
+            ll.contentStart = i + j + 2;
+        }
+        return ll;
+    }
+
+    /** Résultat d'une édition de texte pure (retour à la ligne, raccourci…). */
+    public static final class EditResult {
+        public String text; public int cursor;
+        /** Niveau de titre à appliquer à la frappe suivante (raccourci #), sinon null. */
+        public String pendingHeading;
+        EditResult(String t, int c) { text = t; cursor = c; }
+    }
+
+    /**
+     * Retour à la ligne dans l'éditeur, comportement des applis de notes :
+     * - ligne de liste non vide : nouvelle ligne avec le marqueur suivant
+     *   (case vide, puce, numéro + 1), même indentation, curseur après ;
+     * - ligne de liste vide : on sort de la liste (marqueur retiré, pas de
+     *   nouvelle ligne) ; si indentée, on désindente d'abord d'un niveau ;
+     * - sinon : null (retour à la ligne normal).
+     * Le curseur peut être au milieu du contenu : la ligne est coupée là.
+     */
+    public static EditResult enterKey(String body, int cursor) {
+        if (body == null || cursor < 0 || cursor > body.length()) return null;
+        int lineStart = body.lastIndexOf('\n', Math.max(0, cursor - 1)) + 1;
+        int lineEnd = body.indexOf('\n', cursor);
+        if (lineEnd < 0) lineEnd = body.length();
+        String line = body.substring(lineStart, lineEnd);
+        ListLine ll = parseListLine(line);
+        if (ll == null) return null;
+        String content = line.substring(ll.contentStart);
+        int rel = cursor - lineStart;
+        if (content.trim().isEmpty()) {
+            // sortie de liste : désindenter d'abord, sinon retirer le marqueur
+            if (ll.indent > 0) {
+                String newLine = line.substring(2);
+                String text = body.substring(0, lineStart) + newLine + body.substring(lineEnd);
+                return new EditResult(text, lineStart + Math.max(0, rel - 2));
+            }
+            String text = body.substring(0, lineStart) + body.substring(lineEnd);
+            return new EditResult(text, lineStart);
+        }
+        if (rel < ll.contentStart) return null; // curseur dans le marqueur : normal
+        ListLine next = new ListLine();
+        next.indent = ll.indent; next.kind = ll.kind;
+        next.checked = false;
+        next.number = ll.number + 1;
+        String insert = "\n" + next.indentText() + next.marker();
+        String text = body.substring(0, cursor) + insert + body.substring(cursor);
+        return new EditResult(text, cursor + insert.length());
+    }
+
+    /**
+     * Raccourcis de frappe façon Markdown, déclenchés par l'espace qui vient
+     * d'être tapée (curseur juste après) en début de ligne :
+     * « - »/« * » → puce, « [] »/« [ ] » → case, « 1. » → numérotée (déjà
+     * textuel, rien à faire), « # »/« ## »/« ### » → titre (pendingHeading),
+     * « > » → citation signalée par pendingHeading="Q".
+     * Renvoie null si aucun raccourci ne s'applique.
+     */
+    public static EditResult markdownShortcut(String body, int cursor) {
+        if (body == null || cursor < 2 || cursor > body.length()) return null;
+        if (body.charAt(cursor - 1) != ' ') return null;
+        int lineStart = body.lastIndexOf('\n', Math.max(0, cursor - 1)) + 1;
+        String before = body.substring(lineStart, cursor - 1); // sans l'espace tapée
+        int i = 0;
+        while (i < before.length() && before.charAt(i) == ' ') i++;
+        if (i % 2 != 0) return null;
+        String indent = before.substring(0, i);
+        String token = before.substring(i);
+        String replacement = null;
+        String pending = null;
+        switch (token) {
+            case "-": case "*": replacement = indent + BULLET; break;
+            case "[]": case "[ ]": replacement = indent + CHECK_OFF; break;
+            case "#": replacement = indent; pending = "H1"; break;
+            case "##": replacement = indent; pending = "H2"; break;
+            case "###": replacement = indent; pending = "H3"; break;
+            case ">": replacement = indent; pending = "Q"; break;
+            default: return null;
+        }
+        String text = body.substring(0, lineStart) + replacement + body.substring(cursor);
+        EditResult r = new EditResult(text, lineStart + replacement.length());
+        r.pendingHeading = pending;
+        return r;
+    }
+
+    /** Indente (+1) ou désindente (-1) la ligne du curseur (liste ou non). */
+    public static EditResult indentLine(String body, int cursor, int delta) {
+        if (body == null || cursor < 0 || cursor > body.length() || delta == 0) return null;
+        int lineStart = body.lastIndexOf('\n', Math.max(0, cursor - 1)) + 1;
+        int lineEnd = body.indexOf('\n', cursor);
+        if (lineEnd < 0) lineEnd = body.length();
+        String line = body.substring(lineStart, lineEnd);
+        if (delta > 0) {
+            ListLine ll = parseListLine(line);
+            if (ll != null && ll.indent >= 5) return null; // profondeur raisonnable
+            return new EditResult(body.substring(0, lineStart) + "  " + body.substring(lineStart),
+                    cursor + 2);
+        }
+        if (!line.startsWith("  ")) return null;
+        return new EditResult(body.substring(0, lineStart) + body.substring(lineStart + 2),
+                Math.max(lineStart, cursor - 2));
+    }
+
+    /** Renumérote les listes numérotées contiguës (même indentation) à partir du premier numéro. */
+    public static String renumber(String body) {
+        if (body == null) return "";
+        String[] lines = body.split("\n", -1);
+        Map<Integer, Integer> next = new HashMap<>();
+        for (int i = 0; i < lines.length; i++) {
+            ListLine ll = parseListLine(lines[i]);
+            if (ll == null) { next.clear(); continue; }
+            if (ll.kind != ListLine.NUMBER) {
+                // une autre liste au même niveau ou moins profond casse la suite
+                next.keySet().removeIf(k -> k >= ll.indent);
+                continue;
+            }
+            Integer expected = next.get(ll.indent);
+            int num = expected == null ? ll.number : expected;
+            if (num != ll.number) {
+                lines[i] = ll.indentText() + num + ". " + lines[i].substring(ll.contentStart);
+            }
+            next.put(ll.indent, num + 1);
+            next.keySet().removeIf(k -> k > ll.indent);
+        }
+        return join(lines);
+    }
+
+    /** Bascule la case d'une ligne (index de ligne, indentation acceptée). */
     public static boolean toggleChecklistLine(Note n, int lineIndex) {
         String[] lines = n.body.split("\n", -1);
         if (lineIndex < 0 || lineIndex >= lines.length) return false;
+        ListLine ll = parseListLine(lines[lineIndex]);
+        if (ll == null || ll.kind != ListLine.CHECK) return false;
         String l = lines[lineIndex];
-        if (l.startsWith(CHECK_OFF)) lines[lineIndex] = CHECK_ON + l.substring(2);
-        else if (l.startsWith(CHECK_ON)) lines[lineIndex] = CHECK_OFF + l.substring(2);
-        else return false;
+        lines[lineIndex] = l.substring(0, ll.markerStart)
+                + (ll.checked ? CHECK_OFF : CHECK_ON) + l.substring(ll.contentStart);
         n.body = join(lines);
         return true;
+    }
+
+    /** Coche ou décoche toutes les cases ; renvoie le nombre de lignes changées. */
+    public static int setAllChecked(Note n, boolean checked) {
+        String[] lines = n.body.split("\n", -1);
+        int changed = 0;
+        for (int i = 0; i < lines.length; i++) {
+            ListLine ll = parseListLine(lines[i]);
+            if (ll != null && ll.kind == ListLine.CHECK && ll.checked != checked) {
+                lines[i] = lines[i].substring(0, ll.markerStart)
+                        + (checked ? CHECK_ON : CHECK_OFF) + lines[i].substring(ll.contentStart);
+                changed++;
+            }
+        }
+        if (changed > 0) n.body = join(lines);
+        return changed;
     }
 
     static String join(String[] parts) {
@@ -305,6 +520,11 @@ public final class Core {
               .append(",\"modifiedAt\":").append(n.modifiedAt)
               .append(",\"trashedAt\":").append(n.trashedAt)
               .append(",\"color\":").append(n.color)
+              .append(",\"bgGradient\":").append(n.bgGradient)
+              .append(",\"bgPattern\":").append(n.bgPattern)
+              .append(",\"bgCustom\":").append(n.bgCustom)
+              .append(",\"font\":").append(n.font)
+              .append(",\"lineSpacing\":").append(n.lineSpacing)
               .append(",\"dailyDate\":\"").append(esc(n.dailyDate == null ? "" : n.dailyDate)).append("\"")
               .append(",\"labelIds\":[");
             for (int j = 0; j < n.labelIds.size(); j++) {
@@ -316,7 +536,9 @@ public final class Core {
                 Span s = n.spans.get(j);
                 if (j > 0) sb.append(',');
                 sb.append("{\"s\":").append(s.start).append(",\"e\":").append(s.end)
-                  .append(",\"t\":\"").append(esc(s.type)).append("\"}");
+                  .append(",\"t\":\"").append(esc(s.type)).append('"');
+                if (s.value != 0) sb.append(",\"v\":").append(s.value);
+                sb.append('}');
             }
             sb.append("]}");
         }
@@ -362,6 +584,12 @@ public final class Core {
             n.createdAt = optLong(nm, "createdAt"); n.modifiedAt = optLong(nm, "modifiedAt");
             n.trashedAt = optLong(nm, "trashedAt");
             n.color = optInt(nm, "color", 0);
+            // champs 0.3.0 optionnels : absents dans les notes 0.2.1 et avant
+            n.bgGradient = optInt(nm, "bgGradient", 0);
+            n.bgPattern = optInt(nm, "bgPattern", 0);
+            n.bgCustom = optInt(nm, "bgCustom", 0);
+            n.font = optInt(nm, "font", 0);
+            n.lineSpacing = optInt(nm, "lineSpacing", 118);
             Object dd = nm.get("dailyDate");
             if (dd != null) {
                 if (!(dd instanceof String)) throw new IllegalArgumentException("dailyDate invalide");
@@ -373,6 +601,10 @@ public final class Core {
             if (n.modifiedAt < 0) n.modifiedAt = n.createdAt;
             if (n.trashedAt < 0) n.trashedAt = 0;
             if (n.color < 0 || n.color >= COLOR_COUNT) n.color = 0;
+            if (n.bgGradient < 0 || n.bgGradient >= GRADIENT_COUNT) n.bgGradient = 0;
+            if (n.bgPattern < 0 || n.bgPattern >= PATTERN_COUNT) n.bgPattern = 0;
+            if (n.font < 0 || n.font >= FONT_COUNT) n.font = 0;
+            if (n.lineSpacing < 90 || n.lineSpacing > 200) n.lineSpacing = 118;
             if (n.id.isEmpty() || !ids.add("N" + n.id))
                 throw new IllegalArgumentException("id de note invalide ou dupliqué");
             Object lids = nm.get("labelIds");
@@ -390,11 +622,14 @@ public final class Core {
                     Map<String, Object> sm = asMap(x, "span");
                     int s = reqInt(sm, "s"), e = reqInt(sm, "e");
                     String t = reqString(sm, "t");
-                    if (!t.equals("B") && !t.equals("I") && !t.equals("H"))
+                    if (!SPAN_TYPES.contains(t))
                         throw new IllegalArgumentException("type de span inconnu");
                     if (s < 0 || e > n.body.length() || s >= e)
                         throw new IllegalArgumentException("span hors limites");
-                    n.spans.add(new Span(s, e, t));
+                    int v = optInt(sm, "v", 0);
+                    if (t.equals("SZ") && (v < 50 || v > 300)) v = 100;
+                    if (t.equals("AL") && (v < 0 || v > 2)) v = 0;
+                    n.spans.add(new Span(s, e, t, v));
                 }
             }
             d.notes.add(n);
@@ -492,6 +727,13 @@ public final class Core {
         return sb.toString().trim() + "\n";
     }
 
+    /**
+     * Export Markdown du corps. Fidèle pour : listes (cases, puces,
+     * numérotées, indentation), titres, citation, gras, italique, barré,
+     * souligné (<u>), code, surlignage (==). Les couleurs de texte, tailles,
+     * alignements, police, interligne et fond de note n'existent pas en
+     * Markdown : ils sont conservés uniquement dans l'export JSON.
+     */
     public static String bodyToMarkdown(Note n) {
         String[] lines = n.body.split("\n", -1);
         StringBuilder out = new StringBuilder();
@@ -500,33 +742,63 @@ public final class Core {
             String line = lines[li];
             int lineStart = offset, lineEnd = offset + line.length();
             offset = lineEnd + 1;
+            ListLine ll = parseListLine(line);
             String prefix = "", content = line;
             int contentStart = lineStart;
-            if (line.startsWith(CHECK_OFF)) { prefix = "- [ ] "; content = line.substring(2); contentStart += 2; }
-            else if (line.startsWith(CHECK_ON)) { prefix = "- [x] "; content = line.substring(2); contentStart += 2; }
-            else if (line.startsWith(BULLET)) { prefix = "- "; content = line.substring(2); contentStart += 2; }
-            boolean heading = false;
-            for (Span s : n.spans)
-                if (s.type.equals("H") && s.start <= contentStart && s.end >= lineEnd && !content.trim().isEmpty())
-                    heading = true;
-            // marqueurs gras/italique dans la ligne
-            Map<Integer, String> marks = new LinkedHashMap<>();
-            for (Span s : n.spans) {
-                if (s.type.equals("H")) continue;
-                int a = Math.max(s.start, contentStart), b = Math.min(s.end, lineEnd);
-                if (a >= b) continue;
-                String mk = s.type.equals("B") ? "**" : "*";
-                marks.put(a - contentStart, marks.getOrDefault(a - contentStart, "") + mk);
-                marks.put(b - contentStart, mk + marks.getOrDefault(b - contentStart, ""));
+            if (ll != null) {
+                String marker;
+                switch (ll.kind) {
+                    case ListLine.CHECK: marker = ll.checked ? "- [x] " : "- [ ] "; break;
+                    case ListLine.NUMBER: marker = ll.number + ". "; break;
+                    default: marker = "- ";
+                }
+                prefix = ll.indentText() + marker;
+                content = line.substring(ll.contentStart);
+                contentStart = lineStart + ll.contentStart;
             }
+            String headingPrefix = "";
+            boolean quote = false;
+            for (Span sp : n.spans) {
+                if (sp.start <= contentStart && sp.end >= lineEnd && !content.trim().isEmpty()) {
+                    if (sp.type.equals("H1")) headingPrefix = "## ";
+                    else if (sp.type.equals("H") || sp.type.equals("H2")) headingPrefix = "## ";
+                    else if (sp.type.equals("H3")) headingPrefix = "### ";
+                    else if (sp.type.equals("Q")) quote = true;
+                }
+            }
+            // marqueurs en ligne : [position, ordre, texte] ; fermetures avant ouvertures
+            List<Object[]> marks = new ArrayList<>();
+            for (Span sp : n.spans) {
+                String open, close;
+                switch (sp.type) {
+                    case "B": open = "**"; close = "**"; break;
+                    case "I": open = "*"; close = "*"; break;
+                    case "S": open = "~~"; close = "~~"; break;
+                    case "U": open = "<u>"; close = "</u>"; break;
+                    case "CODE": open = "`"; close = "`"; break;
+                    case "HL": open = "=="; close = "=="; break;
+                    default: continue; // FG, SZ, AL, titres, citation : pas en Markdown
+                }
+                int a = Math.max(sp.start, contentStart), b = Math.min(sp.end, lineEnd);
+                if (a >= b) continue;
+                marks.add(new Object[]{a - contentStart, 1, open});
+                marks.add(new Object[]{b - contentStart, 0, close});
+            }
+            marks.sort((x, y) -> {
+                int c = Integer.compare((Integer) x[0], (Integer) y[0]);
+                return c != 0 ? c : Integer.compare((Integer) x[1], (Integer) y[1]);
+            });
             StringBuilder lb = new StringBuilder();
+            int mi = 0;
             for (int i = 0; i <= content.length(); i++) {
-                String mk = marks.get(i);
-                if (mk != null) lb.append(mk);
+                while (mi < marks.size() && (Integer) marks.get(mi)[0] == i) {
+                    lb.append((String) marks.get(mi)[2]); mi++;
+                }
                 if (i < content.length()) lb.append(content.charAt(i));
             }
             if (li > 0) out.append('\n');
-            if (heading && prefix.isEmpty()) out.append("## ");
+            if (quote && prefix.isEmpty()) out.append("> ");
+            else if (!headingPrefix.isEmpty() && prefix.isEmpty()) out.append(headingPrefix);
             out.append(prefix).append(lb);
         }
         return out.toString();
@@ -558,42 +830,63 @@ public final class Core {
             List<Span> spans = new ArrayList<>();
             boolean first = true;
             for (String raw : lines) {
-                String line = raw.trim();
-                if (first && line.startsWith("# ")) { n.title = line.substring(2).trim(); first = false; continue; }
+                // indentation conservée (sous-listes), fin de ligne nettoyée
+                String line = raw.replaceAll("\\s+$", "");
+                String trimmed = line.trim();
+                if (first && trimmed.startsWith("# ")) { n.title = trimmed.substring(2).trim(); first = false; continue; }
                 first = false;
-                if (line.startsWith("Libellés :")) continue;
-                boolean heading = false;
+                if (trimmed.startsWith("Libellés :")) continue;
+                int indentSpaces = 0;
+                while (indentSpaces < line.length() && line.charAt(indentSpaces) == ' ') indentSpaces++;
+                String indent = line.substring(0, indentSpaces - (indentSpaces % 2));
+                String rest = line.substring(indentSpaces);
+                String lineSpanType = null;
                 String prefix = "";
-                if (line.startsWith("## ")) { heading = true; line = line.substring(3); }
-                else if (line.startsWith("- [ ] ")) { prefix = CHECK_OFF; line = line.substring(6); }
-                else if (line.startsWith("- [x] ") || line.startsWith("- [X] ")) { prefix = CHECK_ON; line = line.substring(6); }
-                else if (line.startsWith("- ") || line.startsWith("* ")) { prefix = BULLET; line = line.substring(2); }
-                // gras / italique
+                if (rest.startsWith("### ")) { lineSpanType = "H3"; rest = rest.substring(4); indent = ""; }
+                else if (rest.startsWith("## ")) { lineSpanType = "H2"; rest = rest.substring(3); indent = ""; }
+                else if (rest.startsWith("# ")) { lineSpanType = "H1"; rest = rest.substring(2); indent = ""; }
+                else if (rest.startsWith("> ")) { lineSpanType = "Q"; rest = rest.substring(2); indent = ""; }
+                else if (rest.startsWith("- [ ] ")) { prefix = CHECK_OFF; rest = rest.substring(6); }
+                else if (rest.startsWith("- [x] ") || rest.startsWith("- [X] ")) { prefix = CHECK_ON; rest = rest.substring(6); }
+                else if (rest.startsWith("- ") || rest.startsWith("* ")) { prefix = BULLET; rest = rest.substring(2); }
+                else {
+                    int j = 0;
+                    while (j < rest.length() && Character.isDigit(rest.charAt(j))) j++;
+                    if (j > 0 && j <= 4 && j + 1 < rest.length()
+                            && rest.charAt(j) == '.' && rest.charAt(j + 1) == ' ') {
+                        prefix = rest.substring(0, j + 2);
+                        rest = rest.substring(j + 2);
+                    }
+                }
+                // marqueurs en ligne : gras, italique, barré, code, surligné, souligné
                 StringBuilder clean = new StringBuilder();
-                int base = body.length() + (body.length() > 0 ? 1 : 0) + prefix.length();
+                int base = body.length() + (body.length() > 0 ? 1 : 0) + indent.length() + prefix.length();
+                String[][] inline = {
+                    {"**", "**", "B"}, {"~~", "~~", "S"}, {"==", "==", "HL"},
+                    {"<u>", "</u>", "U"}, {"`", "`", "CODE"}, {"*", "*", "I"},
+                };
                 int i = 0;
-                while (i < line.length()) {
-                    if (line.startsWith("**", i)) {
-                        int close = line.indexOf("**", i + 2);
-                        if (close > i + 2) {
-                            spans.add(new Span(base + clean.length(), base + clean.length() + (close - i - 2), "B"));
-                            clean.append(line, i + 2, close); i = close + 2; continue;
-                        }
+                while (i < rest.length()) {
+                    boolean matched = false;
+                    for (String[] mk : inline) {
+                        if (!rest.startsWith(mk[0], i)) continue;
+                        int close = rest.indexOf(mk[1], i + mk[0].length());
+                        if (close <= i + mk[0].length()) continue;
+                        int spanStart = base + clean.length();
+                        clean.append(rest, i + mk[0].length(), close);
+                        int v = mk[2].equals("HL") ? 0xFFFFE082 : 0;
+                        spans.add(new Span(spanStart, base + clean.length(), mk[2], v));
+                        i = close + mk[1].length();
+                        matched = true;
+                        break;
                     }
-                    if (line.charAt(i) == '*') {
-                        int close = line.indexOf('*', i + 1);
-                        if (close > i + 1) {
-                            spans.add(new Span(base + clean.length(), base + clean.length() + (close - i - 1), "I"));
-                            clean.append(line, i + 1, close); i = close + 1; continue;
-                        }
-                    }
-                    clean.append(line.charAt(i)); i++;
+                    if (!matched) { clean.append(rest.charAt(i)); i++; }
                 }
                 if (body.length() > 0) body.append('\n');
                 int lineStart = body.length();
-                body.append(prefix).append(clean);
-                if (heading && clean.length() > 0)
-                    spans.add(new Span(lineStart, body.length(), "H"));
+                body.append(indent).append(prefix).append(clean);
+                if (lineSpanType != null && clean.length() > 0)
+                    spans.add(new Span(lineStart, body.length(), lineSpanType));
             }
             n.body = body.toString().trim();
             // recaler les spans si trim a retiré un début (rare : lignes vides en tête)
@@ -814,7 +1107,9 @@ public final class Core {
             offset = lineEnd + 1;
             if (line.trim().isEmpty()) continue;
             for (Span s : n.spans)
-                if (s.type.equals("H") && s.start <= lineStart && s.end >= lineEnd) {
+                if ((s.type.equals("H") || s.type.startsWith("H1") || s.type.equals("H2")
+                        || s.type.equals("H3"))
+                        && s.start <= lineStart && s.end >= lineEnd) {
                     out.add(new Object[]{stripPrefix(line).trim(), lineStart});
                     break;
                 }
