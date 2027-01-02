@@ -2,18 +2,18 @@
 # Compilation de Nota avec les outils officiels du SDK Android
 # (aapt2, javac, d8, zipalign, apksigner), sans Gradle ni dépendance.
 # Prérequis : JAVA_HOME (JDK 17), ANDROID_HOME (SDK Android).
-# Produit : build/Nota-0_2_1.apk
+# Produit : build/Nota-0_3_0.apk
 # Signature : clé stable HORS du dépôt (NOTA_KEYSTORE, à défaut
 # ~/workspace/toolchains/nota.keystore, sinon clé de dev dans build/).
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION_NAME="0.2.1"
-VERSION_CODE=4
+VERSION_NAME="0.3.0"
+VERSION_CODE=5
 MIN_SDK=26
 TARGET_SDK=35
 PACKAGE="fr.dartist.nota"
-APK_NAME="Nota-0_2_1.apk"
+APK_NAME="Nota-0_3_0.apk"
 
 JAVA_HOME="${JAVA_HOME:?Définis JAVA_HOME vers un JDK 17}"
 export PATH="$JAVA_HOME/bin:$PATH"
