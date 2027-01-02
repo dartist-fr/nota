@@ -137,7 +137,7 @@ public class NotaTests {
         for (Note n : mdBack.notes) if (n.title.startsWith("Titre")) m0 = n;
         check("markdown aller-retour : case + spans", m0 != null && m0.hasChecklist()
                 && m0.spans.stream().anyMatch(s -> s.type.equals("B"))
-                && m0.spans.stream().anyMatch(s -> s.type.equals("H")));
+                && m0.spans.stream().anyMatch(s -> s.type.equals("H") || s.type.equals("H2")));
         boolean mdBad = false;
         try { Core.fromMarkdown("   \n\n", now); } catch (IllegalArgumentException e) { mdBad = true; }
         check("markdown vide rejeté", mdBad);
@@ -245,6 +245,146 @@ public class NotaTests {
         check("markdown : liens et tags conservés tels quels",
                 mdLinks.contains("[[Réunion]]") && mdLinks.contains("#projet"));
         check("1000 notes : graphe borné", Core.graphNotes(big, 300).size() == 300);
+
+        // ---- 0.3.0 : listes intelligentes (retour à la ligne, raccourcis, indentation)
+        Core.EditResult er;
+        er = Core.enterKey("☐ Acheter du lait", 17);
+        check("entrée case : nouvelle case vide", er != null
+                && er.text.equals("☐ Acheter du lait\n☐ ") && er.cursor == er.text.length());
+        er = Core.enterKey("☑ Fait", 6);
+        check("entrée case cochée : suivante décochée", er != null
+                && er.text.equals("☑ Fait\n☐ "));
+        er = Core.enterKey("☐ ", 2);
+        check("entrée case vide : sortie de liste", er != null && er.text.equals("") && er.cursor == 0);
+        er = Core.enterKey("• Pomme\n• ", 10);
+        check("entrée puce vide : sortie, lignes précédentes intactes", er != null
+                && er.text.equals("• Pomme\n"));
+        er = Core.enterKey("• Pomme", 7);
+        check("entrée puce : puce suivante", er != null && er.text.equals("• Pomme\n• "));
+        er = Core.enterKey("1. Un\n2. Deux", 13);
+        check("entrée numérotée : numéro + 1", er != null
+                && er.text.equals("1. Un\n2. Deux\n3. "));
+        er = Core.enterKey("  ☐ Sous-tâche", 14);
+        check("entrée indentée : même indentation", er != null
+                && er.text.equals("  ☐ Sous-tâche\n  ☐ "));
+        er = Core.enterKey("  ☐ ", 4);
+        check("entrée sous-case vide : désindente d'abord", er != null
+                && er.text.equals("☐ "));
+        er = Core.enterKey("☐ Acheter du lait", 9);
+        check("entrée au milieu : ligne coupée, case suivante", er != null
+                && er.text.equals("☐ Acheter\n☐  du lait"));
+        check("entrée ligne normale : null", Core.enterKey("Bonjour", 7) == null);
+        check("entrée curseur dans le marqueur : null", Core.enterKey("☐ Tâche", 1) == null);
+
+        er = Core.markdownShortcut("- ", 2);
+        check("raccourci - : puce", er != null && er.text.equals("• ") && er.cursor == 2);
+        er = Core.markdownShortcut("[] ", 3);
+        check("raccourci [] : case", er != null && er.text.equals("☐ "));
+        er = Core.markdownShortcut("[ ] ", 4);
+        check("raccourci [ ] : case", er != null && er.text.equals("☐ "));
+        er = Core.markdownShortcut("## ", 3);
+        check("raccourci ## : titre 2 en attente", er != null && er.text.equals("")
+                && "H2".equals(er.pendingHeading));
+        er = Core.markdownShortcut("> ", 2);
+        check("raccourci > : citation en attente", er != null && "Q".equals(er.pendingHeading));
+        check("raccourci au milieu d'une phrase : null",
+                Core.markdownShortcut("mot - ", 6) == null);
+        er = Core.markdownShortcut("  - ", 4);
+        check("raccourci indenté conservé", er != null && er.text.equals("  • "));
+
+        er = Core.indentLine("☐ Tâche", 2, 1);
+        check("indenter", er != null && er.text.equals("  ☐ Tâche") && er.cursor == 4);
+        er = Core.indentLine("  ☐ Tâche", 4, -1);
+        check("désindenter", er != null && er.text.equals("☐ Tâche") && er.cursor == 2);
+        check("désindenter sans indentation : null", Core.indentLine("☐ Tâche", 2, -1) == null);
+        check("renumérotation", Core.renumber("1. Un\n1. Deux\n5. Trois\n\n9. Reprise")
+                .equals("1. Un\n2. Deux\n3. Trois\n\n9. Reprise"));
+        check("renumérotation sous-liste indépendante",
+                Core.renumber("1. Un\n  1. a\n  1. b\n1. Deux")
+                        .equals("1. Un\n  1. a\n  2. b\n2. Deux"));
+
+        Note indented = note("L", "☐ a\n  ☐ b\n  ☑ c\n• d\n1. e", now);
+        check("hasChecklist indentée", indented.hasChecklist());
+        check("cocher une sous-case", Core.toggleChecklistLine(indented, 1)
+                && indented.body.contains("  ☑ b"));
+        check("tout cocher", Core.setAllChecked(indented, true) == 1
+                && indented.body.startsWith("☑ a"));
+        check("tout décocher", Core.setAllChecked(indented, false) == 3
+                && !indented.body.contains("☑"));
+        check("stripPrefix numérotée indentée",
+                Core.stripPrefix("    12. Texte").equals("Texte"));
+
+        // ---- 0.3.0 : styles riches + fond, aller-retour JSON
+        Note styled = note("Stylée", "gras souligné barré code surligné coloré grand centré", now);
+        styled.spans.add(new Span(0, 4, "B"));
+        styled.spans.add(new Span(5, 13, "U"));
+        styled.spans.add(new Span(14, 19, "S"));
+        styled.spans.add(new Span(20, 24, "CODE"));
+        styled.spans.add(new Span(25, 33, "HL", 0xFFFFE082));
+        styled.spans.add(new Span(34, 40, "FG", 0xFF7C5CFF));
+        styled.spans.add(new Span(41, 46, "SZ", 150));
+        styled.spans.add(new Span(47, 53, "AL", 1));
+        styled.color = 12; styled.bgGradient = 2; styled.bgPattern = 3;
+        styled.bgCustom = 0xFF123456; styled.font = 1; styled.lineSpacing = 135;
+        Data styledData = new Data(); styledData.notes.add(styled);
+        Note styledBack = Core.fromJson(Core.toJson(styledData)).byId(styled.id);
+        check("styles riches : spans et valeurs conservés", styledBack.spans.size() == 8
+                && styledBack.spans.stream().anyMatch(sp -> sp.type.equals("HL") && sp.value == 0xFFFFE082)
+                && styledBack.spans.stream().anyMatch(sp -> sp.type.equals("SZ") && sp.value == 150)
+                && styledBack.spans.stream().anyMatch(sp -> sp.type.equals("AL") && sp.value == 1));
+        check("fond personnalisé conservé", styledBack.color == 12 && styledBack.bgGradient == 2
+                && styledBack.bgPattern == 3 && styledBack.bgCustom == 0xFF123456
+                && styledBack.font == 1 && styledBack.lineSpacing == 135);
+        Note copied = styled.copy();
+        check("copie de note : fond et police suivent", copied.bgCustom == styled.bgCustom
+                && copied.font == 1 && copied.bgPattern == 3);
+
+        // migration 0.2.1 : export avec dailyDate, ancienne palette, spans B/I/H
+        String json021 = "{\"format\":\"nota\",\"version\":1,\"labels\":[],\"notes\":[{"
+                + "\"id\":\"n021\",\"title\":\"Note 0.2.1\",\"body\":\"gras\\n☐ tâche\\nSection\","
+                + "\"pinned\":false,\"archived\":false,\"createdAt\":10,\"modifiedAt\":20,\"trashedAt\":0,"
+                + "\"color\":7,\"dailyDate\":\"2027-01-01\",\"labelIds\":[],"
+                + "\"spans\":[{\"s\":0,\"e\":4,\"t\":\"B\"},{\"s\":13,\"e\":20,\"t\":\"H\"}]}]}";
+        Data mig021 = Core.fromJson(json021);
+        Note migNote = mig021.notes.get(0);
+        check("migration 0.2.1 : rien perdu, nouveaux champs par défaut",
+                migNote.title.equals("Note 0.2.1") && migNote.color == 7
+                && migNote.dailyDate.equals("2027-01-01") && migNote.spans.size() == 2
+                && migNote.bgGradient == 0 && migNote.bgPattern == 0 && migNote.bgCustom == 0
+                && migNote.font == 0 && migNote.lineSpacing == 118);
+        check("migration 0.2.1 : ré-export relisible",
+                Core.fromJson(Core.toJson(mig021)).notes.get(0).spans.size() == 2);
+        boolean badSpan = false;
+        try {
+            Core.fromJson(json021.replace("\"t\":\"B\"", "\"t\":\"ZZ\""));
+        } catch (IllegalArgumentException e) { badSpan = true; }
+        check("type de span inconnu toujours rejeté", badSpan);
+
+        // Markdown riche : export fidèle (hors couleurs/tailles/fond) + import
+        Note mdNote = note("Doc", "Titre un\ncitation ici\n☐ tâche\n  • sous-puce\n1. un\n2. deux\nbarré et code", now);
+        mdNote.spans.add(new Span(0, 8, "H1"));
+        mdNote.spans.add(new Span(9, 21, "Q"));
+        mdNote.spans.add(new Span(58, 63, "S"));
+        mdNote.spans.add(new Span(67, 71, "CODE"));
+        String mdRich = Core.bodyToMarkdown(mdNote);
+        check("markdown riche : titre/citation/listes",
+                mdRich.contains("## Titre un") && mdRich.contains("> citation ici")
+                && mdRich.contains("- [ ] tâche") && mdRich.contains("  - sous-puce")
+                && mdRich.contains("1. un") && mdRich.contains("2. deux"));
+        check("markdown riche : barré et code",
+                mdRich.contains("~~barré~~") && mdRich.contains("`code`"));
+        Data mdRichBack = Core.fromMarkdown("# Doc\n\n" + mdRich + "\n", now);
+        Note mdBackNote = mdRichBack.notes.get(0);
+        check("markdown riche aller-retour : listes et spans",
+                mdBackNote.hasChecklist() && mdBackNote.body.contains("  • sous-puce")
+                && mdBackNote.body.contains("2. deux")
+                && mdBackNote.spans.stream().anyMatch(sp -> sp.type.equals("Q"))
+                && mdBackNote.spans.stream().anyMatch(sp -> sp.type.equals("S"))
+                && mdBackNote.spans.stream().anyMatch(sp -> sp.type.equals("CODE")));
+        Note outlined2 = note("Doc", "Grand titre\ntexte\nPetit titre", now);
+        outlined2.spans.add(new Span(0, 11, "H1"));
+        outlined2.spans.add(new Span(18, 29, "H3"));
+        check("sommaire H1/H3", Core.outline(outlined2).size() == 2);
 
         // mise à jour directe : comparaison de versions
         String sha = UpdateLogic.sha256Hex("apk de test");
